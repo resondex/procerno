@@ -2181,7 +2181,7 @@ for (const project of (await store.listProjects()).filter((p: any) => !p.archive
 // and sites are recomputed from the raw text.
 {
   const { tiesOf } = await import(ROOT + "/src/lib/engine/facts/source_ties.ts");
-  const { computeRunTies, readRunTiesRaw } = await import(ROOT + "/src/lib/engine/source_ties_run.ts");
+  const { computeRunTies, readRunTiesRaw, codedForms, strongForms } = await import(ROOT + "/src/lib/engine/source_ties_run.ts");
   const { siteOf } = await import(ROOT + "/src/lib/engine/facts/sources.ts");
   const tieFail: string[] = [];
   const Better = (await import("better-sqlite3")).default;
@@ -2206,7 +2206,7 @@ for (const project of (await store.listProjects()).filter((p: any) => !p.archive
     // Raw rows on What to buy that cite: text + citations + the coded rules and quote.
     const wtbIntents = new Set(data.intents.filter((i: any) => i.stage === "discovery" || i.stage === "use_case").map((i: any) => i.id));
     const wtbPrompts = new Set(data.prompts.filter((p: any) => p.intent_id && wtbIntents.has(p.intent_id)).map((p: any) => p.id));
-    const codeRows = new Map((db.prepare("SELECT response_id, outcome, top_pick, quote, decision_rules FROM answer_codes WHERE run_id = ? AND source = ?").all(run.id, data.source) as any[]).map((r) => [r.response_id, r]));
+    const codeRows = new Map((db.prepare("SELECT response_id, outcome, top_pick, quote, decision_rules, mentions FROM answer_codes WHERE run_id = ? AND source = ?").all(run.id, data.source) as any[]).map((r) => [r.response_id, r]));
     const core = (await import(ROOT + "/src/lib/engine/view_data.ts")).corePanel(data);
     const raw = (db.prepare("SELECT id, prompt_id, model, citations, text FROM responses WHERE run_id = ?").all(run.id) as any[]).filter(
       (r) => wtbPrompts.has(r.prompt_id) && codeRows.has(r.id) && core.has(r.model ?? run.model) && r.citations && JSON.parse(r.citations).length > 0
@@ -2217,7 +2217,8 @@ for (const project of (await store.listProjects()).filter((p: any) => !p.archive
       const cited = new Set(cites.map((u) => siteOf(u)).filter((x): x is string => !!x));
       if (cited.size === 0) continue;
       const code = codeRows.get(r.id);
-      const ties = tiesOf(r.text, cites, code.decision_rules ? JSON.parse(code.decision_rules) : null, code.quote);
+      const parsed = { mentions: code.mentions ? JSON.parse(code.mentions) : [], outcome: code.outcome, top_pick: code.top_pick };
+      const ties = tiesOf(r.text, cites, code.decision_rules ? JSON.parse(code.decision_rules) : null, code.quote, codedForms(parsed), strongForms(parsed));
       if (ties.style === "none") continue;
       readable.push({ id: r.id, cited, ties, code });
     }
@@ -2237,6 +2238,47 @@ for (const project of (await store.listProjects()).filter((p: any) => !p.archive
     // The pick: a coded pick (outcome pick with a top pick) - the answer facts' pick state is never "none" then.
     const withPick = readable.filter((x) => x.code.outcome === "pick" && x.code.top_pick && x.ties.quote);
     cmp("pick_line_sourced", book.fact("pick_line_sourced", "ai", WHAT_TO_BUY_ALL), withPick.filter((x) => x.ties.quote.sites.some((s: string) => x.cited.has(s))).length, withPick.length);
+    // Brands, recommendations and the pick (rec_sourced / rec_cites / pick_sourced / pick_cites / named_sourced): each
+    // brand's lines recounted on the raw text from the coder's written forms (brandLines inside tiesOf), its sources
+    // the cited sites on those lines (whole line); framing and the pick are the coded answer's (the fact's).
+    {
+      const linesOf = (x: any, forms: string[]) => [...new Set(x.ties.brands.filter((b: any) => forms.includes(b.form)).flatMap((b: any) => b.lines))] as number[];
+      const sitesOn = (x: any, lines: number[]) => new Set<string>(lines.flatMap((l) => x.ties.lines[l].sites.filter((s: string) => x.cited.has(s))));
+      const recCount = new Map<string, number>();
+      for (const x of readable) for (const b of byId.get(x.id)?.brands ?? []) if (b.recommended && b.bucket === "in_analysis") recCount.set(b.key, (recCount.get(b.key) ?? 0) + 1);
+      const T = set.target.key;
+      const rival = [...recCount.entries()].filter(([k]) => k !== T).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))[0]?.[0];
+      for (const key of [T, rival].filter(Boolean) as string[]) {
+        const per = readable.map((x) => {
+          const b = byId.get(x.id)?.brands.find((y: any) => y.key === key);
+          if (!b) return null;
+          const lines = linesOf(x, b.forms);
+          return { b, lines, sites: sitesOn(x, lines), x };
+        }).filter(Boolean) as any[];
+        const named = per.filter((p) => p.lines.length > 0);
+        const rec = named.filter((p) => p.b.recommended);
+        cmp(`named_sourced ${key}`, book.fact("named_sourced", key, WHAT_TO_BUY_ALL), named.filter((p) => p.sites.size > 0).length, named.length);
+        cmp(`rec_sourced ${key}`, book.fact("rec_sourced", key, WHAT_TO_BUY_ALL), rec.filter((p) => p.sites.size > 0).length, rec.length);
+        const sc = new Map<string, number>();
+        for (const p of rec) for (const s of p.sites) sc.set(s, (sc.get(s) ?? 0) + 1);
+        const topSite = [...sc.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))[0]?.[0];
+        if (topSite) cmp(`rec_cites ${key} ${topSite}`, book.fact("rec_cites", `${key}/src:${topSite}`, WHAT_TO_BUY_ALL), sc.get(topSite)!, rec.length);
+        // The pick: its brand's lines and the deciding sentence's line.
+        const picks = readable
+          .filter((x) => byId.get(x.id)?.pick.key === key && byId.get(x.id)?.pick.state !== "none")
+          .map((x) => {
+            const b = byId.get(x.id)!.brands.find((y: any) => y.key === key);
+            const lines = [...new Set([...(b ? linesOf(x, b.forms) : []), ...(x.ties.quote ? [x.ties.quote.line] : [])])];
+            return { lines, sites: sitesOn(x, lines) };
+          })
+          .filter((p) => p.lines.length > 0);
+        cmp(`pick_sourced ${key}`, book.fact("pick_sourced", key, WHAT_TO_BUY_ALL), picks.filter((p) => p.sites.size > 0).length, picks.length);
+        const pc = new Map<string, number>();
+        for (const p of picks) for (const s of p.sites) pc.set(s, (pc.get(s) ?? 0) + 1);
+        const pTop = [...pc.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))[0]?.[0];
+        if (pTop) cmp(`pick_cites ${key} ${pTop}`, book.fact("pick_cites", `${key}/src:${pTop}`, WHAT_TO_BUY_ALL), pc.get(pTop)!, picks.length);
+      }
+    }
     // Conditions: the five units stated most among readable What to buy answers (themes where the run has them).
     const unitCount = new Map<string, number>();
     for (const x of readable) for (const st of byId.get(x.id)?.conds ?? []) if (st.grouping === "theme" || st.grouping === "group") unitCount.set(st.unit, (unitCount.get(st.unit) ?? 0) + 1);

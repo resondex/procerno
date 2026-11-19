@@ -98,6 +98,11 @@ const FIXED: any[] = [
   { pool: "what_to_buy", measures: ["cites_in_text"], row: "source", col: "vendor" },
   { pool: "what_to_buy", measures: ["pick_line_sourced"], row: "engine", col: "none" },
   { pool: "h2h", measures: ["pick_line_sourced"], row: "rival", col: "mode" },
+  // Brands, recommendations and the pick and their sources (2026-11-19): by brand, by AI company, and by site.
+  { pool: "what_to_buy", measures: ["recommended", "rec_sourced", "pick_sourced"], row: "brand", col: "none" },
+  { pool: "what_to_buy", measures: ["rec_sourced"], row: "brand", col: "vendor" },
+  { pool: "what_to_buy", measures: ["rec_cites", "pick_cites"], row: "source", col: "none" },
+  { pool: "h2h", measures: ["pick_sourced"], row: "brand", col: "mode" },
 ];
 if (FIXED.length < 20) throw new Error("fewer than 20 fixed built tables");
 
@@ -162,6 +167,9 @@ for (const project of projects) {
   const inText = lib.LIBRARY.find((e: any) => e.id === "sources_in_text");
   if (!inText || !lib.entryAvailable(inText, wb)) fail(`${project.brand}: the "Sources the AI points to in its text" table is not shown`);
   if (inText && lib.entryAvailable(inText, computeWorkbench({ ...data, sourceTies: null }, {}))) fail(`${project.brand}: the "points to" table shows with no saved source ties`);
+  const recTable = lib.LIBRARY.find((e: any) => e.id === "sources_recommendations");
+  if (!recTable || !lib.entryAvailable(recTable, wb)) fail(`${project.brand}: the "Sources behind each brand's recommendations" table is not shown`);
+  if (recTable && lib.entryAvailable(recTable, computeWorkbench({ ...data, sourceTies: null }, {}))) fail(`${project.brand}: the recommendations-sources table shows with no saved source ties`);
   const vendor0 = wb.engines[0]?.vendor;
   for (const [i, t] of FIXED.entries()) {
     const s = { brand: null, arg: null, ...t, src: t.src === "@second" ? (wb.sources[1] ?? null) : (t.src ?? null), where: t.where ? { ...t.where, label: vendor0 } : null };

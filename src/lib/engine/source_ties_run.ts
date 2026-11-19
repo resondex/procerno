@@ -19,7 +19,9 @@ import type { Project, Run } from "../types";
  */
 
 // st1 (2026-11-19): first reader. Bump when the reader's output changes meaning for identical text.
-export const TIES_VERSION = "st1";
+// st2 (2026-11-19): each line's sites (`l`) and the lines each brand form the coder wrote is found on (`b`, forms
+// interned in the row's `forms`) - the brand and pick attribution (facts/answer_facts.ts).
+export const TIES_VERSION = "st2";
 const CACHE_TTL_MS = 100 * 365 * 24 * 3600 * 1000;
 /** Bodies per read. */
 const PAGE = 300;
@@ -33,16 +35,37 @@ export const runTiesKey = (projectId: string, runId: string, source: string, rev
 async function plan(run: Run, project: Project) {
   const source = await store.getCodesSource(project.id);
   if (!source) return null;
+  // The brand forms are the code rows' as written (mentions and the pick); never the dictionary, so the row stays keyed
+  // by the run's revision alone. A brand the fact layer adds for a two-brand name (rs3) is matched by none of them and
+  // reads as "named, not found in the text".
   const [revision, codes, meta] = await Promise.all([cachedRunRevision(run.id), store.listAnswerCodes(run.id, source), store.listResponseMeta(run.id)]);
   const citations = new Map<string, string[]>();
   for (const r of meta) if (Array.isArray(r.citations) && r.citations.length > 0) citations.set(r.id, r.citations);
-  const items = codes.filter((c) => citations.has(c.response_id)).map((c) => ({ id: c.response_id, citations: citations.get(c.response_id)!, rules: c.decision_rules, quote: c.quote }));
+  const items = codes.filter((c) => citations.has(c.response_id)).map((c) => ({ id: c.response_id, citations: citations.get(c.response_id)!, rules: c.decision_rules, quote: c.quote, forms: codedForms(c), strong: strongForms(c) }));
   return { source, revision, items };
 }
 
+/** The brand names an answer's code row writes - every mention's brand and the top pick - as written, each once. */
+export function codedForms(c: { mentions?: { brand: string }[] | null; top_pick?: string | null }): string[] {
+  const out: string[] = [];
+  for (const m of c.mentions ?? []) if (m?.brand && !out.includes(m.brand)) out.push(m.brand);
+  if (c.top_pick && !out.includes(c.top_pick)) out.push(c.top_pick);
+  return out;
+}
+
+/** The forms the code row frames recommended, and the pick (source_ties.ts brandLines `strong`). */
+export function strongForms(c: { mentions?: { brand: string; framing?: string }[] | null; outcome?: string | null; top_pick?: string | null }): Set<string> {
+  const out = new Set<string>();
+  for (const m of c.mentions ?? []) if (m?.brand && m.framing === "recommended") out.add(m.brand);
+  if (c.outcome === "pick" && c.top_pick) out.add(c.top_pick);
+  return out;
+}
+
 /** The pure step (exported for the checks): bodies in, the saved row out. */
-export function buildRunTies(items: readonly { id: string; text: string; citations: readonly string[]; rules: { condition: string; choice: string; product?: string }[] | null; quote: string | null }[]): StoredRunTies {
-  const read: { id: string; ties: AnswerTies }[] = items.map((it) => ({ id: it.id, ties: tiesOf(it.text, it.citations, it.rules, it.quote) }));
+export function buildRunTies(
+  items: readonly { id: string; text: string; citations: readonly string[]; rules: { condition: string; choice: string; product?: string }[] | null; quote: string | null; forms?: readonly string[]; strong?: ReadonlySet<string> }[]
+): StoredRunTies {
+  const read: { id: string; ties: AnswerTies }[] = items.map((it) => ({ id: it.id, ties: tiesOf(it.text, it.citations, it.rules, it.quote, it.forms ?? [], it.strong ?? new Set()) }));
   return encodeRunTies(read);
 }
 

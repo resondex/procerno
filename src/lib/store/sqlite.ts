@@ -1964,6 +1964,19 @@ export const sqliteStore: Store = {
     );
   },
 
+  async getResponse(id) {
+    const r = getDb().prepare("SELECT * FROM responses WHERE id = ?").get(id) as Record<string, unknown> | undefined;
+    if (!r) return null;
+    return {
+      ...r,
+      model: (r.model as string) ?? "",
+      finish_reason: (r.finish_reason as string | null) ?? null,
+      citations: r.citations ? JSON.parse(r.citations as string) : null,
+      coder_model: (r.coder_model as string | null) ?? null,
+      search_count: (r.search_count as number | null) ?? null,
+    } as ResponseRow;
+  },
+
   async listResponseMeta(runId: string, opts?: { textStats: true }) {
     // Local file: no egress to save, so derive from the full rows.
     const rows = await this.listResponses(runId);

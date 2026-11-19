@@ -1217,6 +1217,8 @@ export interface Store {
    */
   countResponsesByModel(runId: string): Promise<Record<string, number>>;
   listResponses(runId: string): Promise<ResponseRow[]>;
+  /** One answer by id, body included (any prompt, hidden or not); null = no such answer. Read-only. */
+  getResponse(id: string): Promise<ResponseRow | null>;
   /** listResponses without answer bodies - see ResponseMetaRow. */
   listResponseMeta(runId: string): Promise<ResponseMetaRow[]>;
   listResponseMeta(

@@ -1707,6 +1707,12 @@ export const pgStore: Store = {
     );
   },
 
+  async getResponse(id) {
+    const sql = await db();
+    const rows = await sql`SELECT * FROM responses WHERE id = ${id}`;
+    return rows.length ? ({ ...responseMeta(rows[0]), text: rows[0].text } as ResponseRow) : null;
+  },
+
   async listResponseMeta(runId: string, opts?: { textStats: true }) {
     const sql = await db();
     // Every column but the body. Text stats ride along only when asked:

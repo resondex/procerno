@@ -322,6 +322,10 @@ const cited = (f: AnswerFact) => (f.sources?.length ?? 0) > 0;
 const citesSite = (f: AnswerFact, c: MeasureCtx) => !!c.src && !!f.sources?.some((s) => s.site === c.src);
 /** The answer's text is readable for source ties (source_ties.ts): it cites something and points with marks or links. */
 const readable = (f: AnswerFact) => cited(f) && !!f.ties && f.ties.style !== "none";
+/** Where the subject brand(s) the answer names are found in its text (only those found on a line). */
+const namedAt = (f: AnswerFact, c: MeasureCtx) => f.brands.filter((b) => isSubj(c, b.key) && (b.at?.lines.length ?? 0) > 0).map((b) => b.at!);
+/** The same, for the subject brand(s) the answer recommends (the pick counts, ruling 6). */
+const recAt = (f: AnswerFact, c: MeasureCtx) => f.brands.filter((b) => isSubj(c, b.key) && b.recommended && (b.at?.lines.length ?? 0) > 0).map((b) => b.at!);
 /** The answer's statements of the measure's condition (to-filter applied). */
 const condStmts = (f: AnswerFact, c: MeasureCtx) => (c.cond ? (f.conds ?? []).filter((s) => c.cond!.units.has(s.unit) && (!c.cond!.to || s.toKeys.includes(c.cond!.to))) : []);
 /** The answer states the measure's condition (and is in its numerator slice). */
@@ -589,6 +593,57 @@ export const MEASURES: readonly Measure[] = [
     hit: (f) => (f.quoteAt?.sites.length ?? 0) > 0,
     print: "whole",
   },
+  /* -- brands, recommendations and the pick and their sources (Tyler 2026-11-19: computed, no coded field): a brand's
+   * lines are the lines that name it, the pick's add its deciding sentence; a source counts for the whole line
+   * (source_ties.ts attributedSites). The base keeps only readable answers where the brand (or the pick) was found
+   * on a line - a brand named by the coder but not found in the text is in no base. -- */
+  {
+    id: "rec_sourced",
+    name: "Of the readable answers recommending the brand, found in the text, a line naming it points to a source",
+    subject: "brand",
+    legal: ALL,
+    base: (f, c) => readable(f) && recAt(f, c).length > 0,
+    hit: (f, c) => recAt(f, c).some((a) => a.sites.length > 0),
+    print: "whole",
+  },
+  {
+    id: "rec_cites",
+    name: "Of the readable answers recommending the brand, found in the text, a line naming it points to the site",
+    subject: "brand",
+    src: true,
+    legal: ALL,
+    base: (f, c) => readable(f) && recAt(f, c).length > 0,
+    hit: (f, c) => !!c.src && recAt(f, c).some((a) => a.sites.includes(c.src!)),
+    print: "whole",
+  },
+  {
+    id: "pick_sourced",
+    name: "Of the readable answers picking the brand, the pick found in the text, a line it sits on points to a source",
+    subject: "brand",
+    legal: PICK_TYPES,
+    base: (f, c) => readable(f) && picks(f, c) && (f.pick.at?.lines.length ?? 0) > 0,
+    hit: (f) => (f.pick.at?.sites.length ?? 0) > 0,
+    print: "whole",
+  },
+  {
+    id: "pick_cites",
+    name: "Of the readable answers picking the brand, the pick found in the text, a line it sits on points to the site",
+    subject: "brand",
+    src: true,
+    legal: PICK_TYPES,
+    base: (f, c) => readable(f) && picks(f, c) && (f.pick.at?.lines.length ?? 0) > 0,
+    hit: (f, c) => !!c.src && !!f.pick.at?.sites.includes(c.src),
+    print: "whole",
+  },
+  {
+    id: "named_sourced",
+    name: "Of the readable answers naming the brand, found in the text, a line naming it points to a source",
+    subject: "brand",
+    legal: ALL,
+    base: (f, c) => readable(f) && namedAt(f, c).length > 0,
+    hit: (f, c) => namedAt(f, c).some((a) => a.sites.length > 0),
+    print: "whole",
+  },
 
   /* -- conditions (layer 1's statements; ruling 4: of ALL the answers in the scope; ruling 10: one question-type
    * scope at a time - a scope pooling question types is refused) -- */
@@ -799,6 +854,10 @@ export const DATA_MEASURES: readonly DataMeasure[] = [
   { ...dm("cites_in_text", "cites_in_text", "ai", "Sources", "Points to this source in the text", "Of the answers that cite at least one source and point to their sources in the text, the share that point to this site next to what they say. Answers that only list their sources are left out."), src: true },
   { ...dm("cites_unused", "cites_unused", "ai", "Sources", "Returned but never pointed to", "Of the answers that cite this site and point to their sources in the text, the share that never point to it next to what they say."), src: true },
   dm("pick_line_sourced", "pick_line_sourced", "ai", "Sources", "The deciding sentence has a source", "Of the answers that point to their sources in the text and make a pick, the share whose deciding sentence sits on a line that points to a source."),
+  dm("rec_sourced", "rec_sourced", "brand", "Sources", "Its recommendation has a source", "Of the answers that recommend the brand and cite sources we can read line by line, the share where a line naming the brand points to a source. Answers where the brand's name is not found in the text are left out."),
+  { ...dm("rec_cites", "rec_cites", "brand", "Sources", "Its recommendation cites this source", "Of the answers that recommend the brand and cite sources we can read line by line, the share where a line naming the brand points to this site."), src: true },
+  dm("pick_sourced", "pick_sourced", "brand", "Sources", "Its pick has a source", "Of the answers that pick the brand and cite sources we can read line by line, the share where a line naming the brand, or the deciding sentence, points to a source."),
+  { ...dm("pick_cites", "pick_cites", "brand", "Sources", "Its pick cites this source", "Of the answers that pick the brand and cite sources we can read line by line, the share where a line naming the brand, or the deciding sentence, points to this site."), src: true },
 ];
 
 export const DATA_MEASURE_BY_ID: ReadonlyMap<string, DataMeasure> = new Map(DATA_MEASURES.map((m) => [m.id, m]));

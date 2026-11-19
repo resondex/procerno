@@ -106,7 +106,28 @@ const ok = (label: string, cond: boolean, detail = "") => {
   // The saved form round-trips.
   const t1 = T.tiesOf(lines.map((l) => l.text).join("\n"), ["https://alpha.com"], [{ condition: "small teams", choice: "Gamma" }, { condition: "nowhere at all", choice: "X" }], "choose Gamma for small teams");
   const row = T.encodeRunTies([{ id: "a1", ties: t1 }]);
-  eq("saved form round-trips", T.decodeAnswerTies(row, "a1"), { style: t1.style, used: t1.used, rules: t1.rules, quote: t1.quote });
+  const back = T.decodeAnswerTies(row, "a1");
+  eq("saved form round-trips", { style: back.style, used: back.used, rules: back.rules, quote: back.quote }, { style: t1.style, used: t1.used, rules: t1.rules, quote: t1.quote });
+  eq("saved form: each line's sites", [...back.lineSites.entries()], [[0, ["alpha.com"]]]);
+
+  // Brand lines (brandLines): token-bounded, case set aside, plural / possessive tolerant, never part of a hyphenated
+  // word, longest form first, footers skipped, everyday words only with their capitals.
+  const bl = (texts: string[], forms: string[], strong: string[] = []) =>
+    T.brandLines(texts.map((text) => ({ text })), forms, new Set(strong)).map((b: any) => [b.form, b.lines]);
+  eq("brand lines: bounded and case set aside", bl(["We use JIRA daily.", "Jirassic park", "jira's reports"], ["Jira"]), [["Jira", [0, 2]]]);
+  eq("brand lines: plurals", bl(["Two Pixels in the drawer"], ["Pixel"]), [["Pixel", [0]]]);
+  eq("brand lines: a hyphenated word is one word", bl(["Microsoft-heavy enterprises", "Microsoft's tools", "a Jira-style board"], ["Microsoft", "Jira"]), [["Microsoft", [1]], ["Jira", []]]);
+  eq("brand lines: hyphen or space between a form's words", bl(["Coca Cola and Coca-Cola"], ["Coca-Cola"]), [["Coca-Cola", [0]]]);
+  const longest = T.brandLines([{ text: "Google Pixel 9 beats the rest; Google Maps works on any phone." }], ["Google", "Google Pixel 9"]);
+  eq("brand lines: longest first - the maker word only where the product name is not", longest.map((b: any) => b.spans.map((x: any) => [x.start, x.end])), [[[31, 37]], [[0, 14]]]);
+  eq("brand lines: a footer of links (readTies' flag) is skipped", T.brandLines([{ text: "Asana", footer: true }, { text: "Asana" }], ["Asana"])[0].lines, [1]);
+  eq("brand lines: an everyday word needs its capitals", bl(["software teams agree", "Slack or Teams for chat"], ["Teams"]), [["Teams", [1]]]);
+  eq("brand lines: an everyday word opening a clause, named only - left out", bl(["Teams wanting a visual board", "Target is my pick."], ["Teams", "Target"]), [["Teams", []], ["Target", []]]);
+  eq("brand lines: ...counted when recommended or the pick", bl(["Target is my pick."], ["Target"], ["Target"]), [["Target", [0]]]);
+  eq("brand lines: ...counted when every word is capitalised", bl(["Kettle Brand Honey Dijon - sweet."], ["Kettle Brand"]), [["Kettle Brand", [0]]]);
+  eq("brand lines: ® dropped like the display text", bl(["The American Express® Gold Card earns points."], ["American Express® Gold Card"]), [["American Express® Gold Card", [0]]]);
+  eq("display line: marks, links and markers out, table cells apart", [T.displayLine("- **Jira** — best overall.[9][10]"), T.displayLine("| Asana | Teams | [asana.com](https://asana.com/x) |"), T.displayLine("Use it ([nerdwallet.com](https://nerdwallet.com/a)).")], ["Jira — best overall.", "Asana · Teams", "Use it."]);
+  eq("attribution: whole line, line order then pointer order", T.attributedSites((l: number) => (l === 3 ? ["b.com", "a.com"] : l === 1 ? ["a.com"] : []), [3, 1, 3]), ["a.com", "b.com"]);
   eq("saved form: an absent answer", T.decodeAnswerTies(row, "zz"), null);
 }
 
@@ -135,6 +156,32 @@ const EXAMPLE = "28606ca1-72af-404d-be60-8d3a13e23b8e";
     eq("example: every rule located", t.rules.every(Boolean), true);
     eq("example: the deciding quote in the Bottom line paragraph, no source", t.quote ? [t.quote.line, t.quote.sites] : null, [10, []]);
   }
+}
+
+/* ------------------------------- 2b. the overlay record of the fixed answer ------------------------------- */
+{
+  const { answerOverlay } = await import(ROOT + "/src/lib/engine/answer_overlay.ts");
+  const o: any = await answerOverlay(EXAMPLE);
+  eq("overlay: brands in order", o.brands.map((b: any) => b.name), ["Jira", "Linear", "GitHub Projects", "Azure DevOps Boards", "Microsoft", "YouTrack", "Trello", "Asana", "ClickUp"]);
+  eq("overlay: framing (first four recommended)", o.brands.map((b: any) => b.framing), ["recommended", "recommended", "recommended", "recommended", "named", "named", "named", "named", "named"]);
+  eq("overlay: Jira is the pick", o.brands.map((b: any) => b.isPick), [true, false, false, false, false, false, false, false, false]);
+  eq("overlay: Jira's lines and sources", [o.brands[0].lines, [...o.brands[0].sites].sort()], [[0, 2, 10], ["asana.com", "atlassian.com", "techrepublic.com"]]);
+  eq("overlay: Microsoft only where it is not part of Microsoft-heavy", o.brands[4].lines, [5]);
+  eq("overlay: the pick, its deciding sentence in the Bottom line paragraph, no source there", [o.pick.name, o.pick.line, o.pick.quoteSites], ["Jira", 10, []]);
+  eq("overlay: the deciding sentence's span", o.lines[10].quoteSpan && o.lines[10].text.slice(o.lines[10].quoteSpan.start, o.lines[10].quoteSpan.end), "Choose Jira by default for a conventional software organization.");
+  eq("overlay: the pick's own lines have sources (its brand's lines)", [...o.pick.sites].sort(), ["asana.com", "atlassian.com", "techrepublic.com"]);
+  eq("overlay: 12 rules, their lines", o.rules.map((r: any) => r.line), [0, 3, 4, 5, 6, 7, 8, 9, 10, 10, 10, 10]);
+  eq(
+    "overlay: rules' sources",
+    o.rules.map((r: any) => [...r.sites].sort()),
+    [["asana.com", "atlassian.com", "techrepublic.com"], [], [], [], [], ["asana.com"], ["asana.com"], ["forbes.com", "ordio.com"], [], [], [], []]
+  );
+  eq("overlay: a rule's span", o.lines[5].ruleSpans.map((r: any) => o.lines[5].text.slice(r.start, r.end)), ["standardized on Microsoft’s repositories, CI/CD"]);
+  eq("overlay: Microsoft's span inside the rule's", o.lines[5].brandSpans.map((b: any) => o.lines[5].text.slice(b.start, b.end)), ["Azure DevOps Boards", "Microsoft"]);
+  eq("overlay: counts", [o.counts.brandsNamed, o.counts.brandsRecommended, o.counts.rulesStated, o.counts.rulesOnSourcedLine, o.counts.rulesNotPlaced, o.counts.argumentsMade, o.counts.sourcesPointed, o.counts.sourcesReturned, o.counts.pickSentenceSourced, o.counts.statesPrice, o.counts.statesSpecs], [9, 4, 12, 4, 0, 4, 5, 10, false, false, false]);
+  eq("overlay: the URLs never pointed to", o.sources.filter((x: any) => !x.pointed).map((x: any) => x.site), ["projectmanager.com", "techrepublic.com", "pcmag.com", "airtable.com", "teamwork.com"]);
+  eq("overlay: arguments carry no position yet", o.args.map((a: any) => [a.code, a.phrases.length, a.sites]), [["agile execution", 0, null], ["developer tooling", 0, null], ["ease of use", 0, null], ["process fit", 0, null]]);
+  ok("overlay: tie style marks", o.tie.style === "marks" && o.tie.sentence === null);
 }
 
 /* ------------------------------- 3. the saved row ------------------------------- */

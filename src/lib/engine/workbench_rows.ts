@@ -63,7 +63,7 @@ export type WbFact = [
   number,
   number,
   number,
-  [number, number][],
+  ([number, number] | [number, number, number[]])[],
   number[],
   number[],
   [number[], number] | null,
@@ -72,8 +72,9 @@ export type WbFact = [
   WbTies | null,
 ];
 /** [style 0 none / 1 marks / 2 links, used: indexes into `sources`, quote: indexes into `sources` its line points to
- * (null = not located)]; the row's ties are null when the answer cites nothing or the run has no saved row. */
-export type WbTies = [number, number[], number[] | null];
+ * (null = not located), pick: indexes into `sources` the pick's lines point to (null = no pick, or not found; absent on
+ * an older payload)]; the row's ties are null when the answer cites nothing or the run has no saved row. */
+export type WbTies = [number, number[], number[] | null, (number[] | null)?];
 export const R = { engine: 0, prompt: 1, response: 2, pick: 3, brands: 4, args: 5, verdicts: 6, sent: 7, price: 8, sources: 9, ties: 10 } as const;
 const TIE_STYLE = ["none", "marks", "links"] as const;
 
@@ -149,9 +150,26 @@ export function decodeFacts(view: WorkbenchView): AnswerFact[] {
       rival: p.rival >= 0 ? brand(p.rival) : null,
       line: null,
       engine: { id: e.id, vendor: e.vendor, tier: e.tier, mode: e.mode },
-      pick: pickIdx < 0 ? { state: "none", key: null, name: null, written: null } : { state: B[pickIdx].bucket, ...brand(pickIdx), written: null },
+      pick:
+        pickIdx < 0
+          ? { state: "none", key: null, name: null, written: null }
+          : { state: B[pickIdx].bucket, ...brand(pickIdx), written: null, ...(readable ? { at: tie![3] ? { lines: [0], sites: tie![3].map((x) => view.sources[x]) } : { lines: [], sites: [] } } : {}) },
+      // Line numbers are not carried: a found brand or pick reads as one placeholder line (the measures read only
+      // whether it was found and the sites).
       brands: r[R.brands].map(
-        ([i, bits], order): NamedBrand => ({ ...brand(i), bucket: "in_analysis", recommended: (bits & 1) === 1, framedRecommended: false, negative: (bits & 2) === 2, order, mentioned: true, written: "", forms: [], recForms: [] })
+        ([i, bits, sites], order): NamedBrand => ({
+          ...brand(i),
+          bucket: "in_analysis",
+          recommended: (bits & 1) === 1,
+          framedRecommended: false,
+          negative: (bits & 2) === 2,
+          order,
+          mentioned: true,
+          written: "",
+          forms: [],
+          recForms: [],
+          ...(readable ? { at: { lines: (bits & 4) === 4 ? [0] : [], sites: (sites ?? []).map((x) => view.sources[x]) } } : {}),
+        })
       ),
       verdicts,
       args: r[R.args].map((a) => view.args[a]),

@@ -20,9 +20,10 @@ export type { WbBrand, WbEngine, WbFact, WbPrompt, WorkbenchView } from "./workb
  * What a row carries is what the measures read (workbench_rows.ts decodes it back into an AnswerFact):
  *   [engine, prompt, response, pick, brands, args, verdicts, sent, price, sources, ties]
  *  - pick: index into `brands` of the pick (any bucket - ruling 8 reads the brand's bucket); -1 = no pick;
- *  - brands: [index, bits] for every brand IN ANALYSIS the answer names, in order of first appearance (bits: 1
- *    recommended - a pick counts, ruling 6 -, 2 named as one to avoid); brands outside of analysis are left out
- *    (ruling 8: never a subject, never a row);
+ *  - brands: [index, bits, sites?] for every brand IN ANALYSIS the answer names, in order of first appearance (bits:
+ *    1 recommended - a pick counts, ruling 6 -, 2 named as one to avoid, 4 found on a line of the text); `sites` (only
+ *    when found) = indexes into `sources` of the sites its lines point to (source_ties.ts attributedSites); brands
+ *    outside of analysis are left out (ruling 8: never a subject, never a row);
  *  - args: argument or topic indexes; verdicts: one per VERDICT_FIELDS, -1 = not asked, else the value's index;
  *  - sent: null = not asked, else [brands in analysis it sends the buyer to, how many of the tracker's own other
  *    products it offers];
@@ -32,7 +33,8 @@ export type { WbBrand, WbEngine, WbFact, WbPrompt, WorkbenchView } from "./workb
  *    distinct site, facts/sources.ts); `sourceOwner` says whose own site each is (none, one or several brands);
  *  - ties: null = the answer cites nothing or the run has no saved source ties (source_ties_run.ts), else [style 0
  *    none / 1 marks / 2 links, the cited sites its text points to next to a claim, the sites the deciding sentence's
- *    line points to (null = not located)] - indexes into `sources`. The decoded quote line number is not carried.
+ *    line points to (null = not located), the sites the pick's lines point to (null = no pick, or the pick not found
+ *    on a line)] - indexes into `sources`. The decoded line numbers are not carried.
  *
  * The first version's rollups (rows / extra / doubt / codes) are gone: nothing read them.
  */
@@ -148,7 +150,12 @@ export function computeWorkbench(data: ViewData, request: ViewRequest = {}): Wor
       promptIdx.get(f.promptId)!,
       responseIds.length,
       f.pick.state === "none" ? -1 : brandIdx.get(f.pick.key!)!,
-      f.brands.filter((b) => b.bucket === "in_analysis").map((b) => [brandIdx.get(b.key)!, (b.recommended ? 1 : 0) | (b.negative ? 2 : 0)]),
+      f.brands
+        .filter((b) => b.bucket === "in_analysis")
+        .map((b): WbFact[4][number] => {
+          const bits = (b.recommended ? 1 : 0) | (b.negative ? 2 : 0) | (b.at?.lines.length ? 4 : 0);
+          return b.at?.lines.length ? [brandIdx.get(b.key)!, bits, b.at.sites.filter((x) => srcIdx.has(x)).map((x) => srcIdx.get(x)!)] : [brandIdx.get(b.key)!, bits];
+        }),
       (f.args ?? []).map((a) => argIdx.get(a)!),
       VERDICT_FIELDS.map((v) => {
         const x = f.verdicts[v];
@@ -162,6 +169,7 @@ export function computeWorkbench(data: ViewData, request: ViewRequest = {}): Wor
             f.ties.style === "marks" ? 1 : f.ties.style === "links" ? 2 : 0,
             f.ties.used.map((x) => srcIdx.get(x)!).filter((i) => i !== undefined),
             f.quoteAt ? f.quoteAt.sites.filter((x) => srcIdx.has(x)).map((x) => srcIdx.get(x)!) : null,
+            f.pick.at?.lines.length ? f.pick.at.sites.filter((x) => srcIdx.has(x)).map((x) => srcIdx.get(x)!) : null,
           ]
         : null,
     ];
@@ -222,7 +230,9 @@ export function computeWorkbench(data: ViewData, request: ViewRequest = {}): Wor
 // wb10 (2026-11-19): where each answer's text points to its sources (source_ties.ts) - the tie style, the cited sites
 // pointed to next to a claim, the deciding sentence's line; the run's saved source ties ride the key (cachedView's
 // sourceTies extra).
-const WORKBENCH_VERSION = "wb10";
+// wb11 (2026-11-19): each brand's lines (found or not) and the sites they point to, and the pick's - the "its
+// recommendation / its pick has a source" numbers (rec_sourced, rec_cites, pick_sourced, pick_cites).
+const WORKBENCH_VERSION = "wb11";
 export function computeWorkbenchCached(run: Run, project: Project, request: ViewRequest = {}): Promise<WorkbenchView | null> {
   const r = requestOf(request);
   return cachedView("workbench", WORKBENCH_VERSION, run, project, (d) => computeWorkbench(d, r), { judge: true, setupDecision: true, siteOwners: true, sourceTies: true }, r);

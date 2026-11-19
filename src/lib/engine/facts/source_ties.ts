@@ -33,6 +33,7 @@
 import { plainText } from "../../answer_passage";
 import { definitionStems } from "../definition_overlap";
 import { siteOf } from "./sources";
+import { BRAND_DOMINATED, COMMON_WORDS } from "../everyday_words";
 
 export type TieStyle = "marks" | "links" | "none";
 
@@ -280,6 +281,260 @@ export function locate(lines: readonly { text: string }[] | LocateLines, wording
   return null;
 }
 
+/* ------------------------------- the attribution rule ------------------------------- */
+
+/**
+ * THE ATTRIBUTION RULE - the one place it lives (Tyler 2026-11-19: computed after coding, never coded; "whole line
+ * for now, that can always change"). A source counts for EVERYTHING on the line it is marked on, and for nothing on
+ * any other line. Given what each line points to and the lines a thing (a rule, the deciding sentence, a brand, the
+ * pick) sits on, the sources that count for it: the union of its lines' sites, in line order then pointer order,
+ * each once. Every reader of ties - the saved row, layer 1's brands and pick, the per-answer overlay - goes through
+ * this function, so changing the rule (to a sentence, to a phrase) is a change here and a re-read of old waves.
+ */
+export function attributedSites(sitesOfLine: (line: number) => readonly string[], lineNos: readonly number[]): string[] {
+  const out: string[] = [];
+  for (const l of [...new Set(lineNos)].sort((a, b) => a - b)) for (const s of sitesOfLine(l)) if (!out.includes(s)) out.push(s);
+  return out;
+}
+
+/* ------------------------------- display text and brand lines ------------------------------- */
+
+/** A link label that is only a site or URL (ChatGPT search's "([nerdwallet.com](...))") is a pointer, not words. */
+const DOMAINISH = /^\s*(?:https?:\/\/)?(?:www\.)?[a-z0-9-]+(?:\.[a-z0-9-]+)+(?:\/\S*)?\s*$/i;
+
+/**
+ * A line as a reader sees it: numbered marks, link syntax and bare URLs out (a link keeps its label unless the label
+ * is itself a site), markdown markers and list bullets out (plainText), empty brackets and the space before
+ * punctuation left behind by a removed pointer tidied. Brand spans, rule spans and the deciding-sentence span are
+ * character positions in THIS text.
+ */
+export function displayLine(raw: string): string {
+  // A table row's cells read apart (" · "), never run together.
+  const row = /^\s*\|.*\|\s*$/.test(raw ?? "") ? raw.trim().replace(/^\|\s*|\s*\|$/g, "").replace(/\s*\|\s*/g, " · ") : raw ?? "";
+  const s = row
+    .replace(MD_LINK, (_a, label: string) => (!label.trim() || DOMAINISH.test(label) ? " " : ` ${label} `))
+    .replace(BARE_URL, " ")
+    .replace(MARK, "");
+  return plainText(s)
+    .replace(/\(\s*[,;]?\s*\)/g, "")
+    .replace(/\s+([.,;:!?)])/g, "$1")
+    .replace(/\(\s+/g, "(")
+    .replace(/\s+/g, " ")
+    // A table cell emptied by a removed pointer leaves no stray separator.
+    .replace(/(?:\s*·)+\s*$/, "")
+    .replace(/^\s*(?:·\s*)+/, "")
+    .replace(/·(?:\s*·)+/g, "·")
+    .trim();
+}
+
+const reEsc = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+const WORDCH = "\\p{L}\\p{N}+";
+const HYPHEN = /[-‐‑–]/;
+const ALNUM = /[\p{L}\p{N}]/u;
+
+/** A form whose every word is everyday English (everyday_words.ts: COMMON_WORDS, not BRAND_DOMINATED) - "Teams",
+ * "To Do", "Project" - names the brand only where the text writes it with the form's capitals; written lowercase it
+ * is the everyday word ("software teams", "a project"). Opening the line, a table cell or a sentence any word is
+ * capitalised, so there it counts only when two or more of its words are all capitalised ("Kettle Brand"), or when
+ * the coder recorded the brand as recommended or the pick (`strong` - such a brand is the subject the answer opens
+ * on: "Target is my pick..."). A named-only one-word everyday form opening a clause ("Teams wanting a visual
+ * workspace...") is left uncounted - the residue the r15 brand judge exists for; this reader calls no model. */
+function everydayForm(form: string): boolean {
+  const words = form.toLowerCase().match(/[a-z]+/g) ?? [];
+  return words.length > 0 && words.every((w) => (COMMON_WORDS.has(w) || w.length <= 2) && !BRAND_DOMINATED.has(w));
+}
+
+/** The text's words carry the form's capitals (each form word that opens with a capital opens with one in the text). */
+function capitalsKept(form: string, written: string): boolean {
+  const fw = form.split(/[\s\-\u2010\u2011\u2013\u2014]+/).filter(Boolean);
+  const tw = written.split(/[\s\-\u2010\u2011\u2013]+/).filter(Boolean);
+  return fw.every((w, i) => !/^\p{Lu}/u.test(w) || /^\p{Lu}/u.test(tw[i] ?? ""));
+}
+
+/** Two or more words, every one written with a capital ("Kettle Brand", "Food Network") - not mere sentence case. */
+function allCapitalised(written: string): boolean {
+  const ws = written.split(/[\s\-\u2010\u2011\u2013]+/).filter(Boolean);
+  return ws.length >= 2 && ws.every((w) => /^\p{Lu}/u.test(w));
+}
+
+/** The position opens the line, a table cell or a sentence - where any word is written with a capital. */
+function opensClause(text: string, at: number): boolean {
+  const before = text.slice(0, at).trimEnd();
+  return before === "" || /(?:[.!?:;·]|\s-|—|–)$/.test(before);
+}
+
+/** A brand form as a pattern over display text: case set aside, any run of spaces or hyphens between its words,
+ * either apostrophe, token-bounded on both sides (a letter, digit or "+" on either side is no boundary), with a
+ * plural or possessive tail allowed ("Jiras", "Jira's"). */
+function formPattern(form: string): RegExp | null {
+  // The display text drops ® and ™ (plainText); so does the form.
+  const f = form.replace(/[®™]/g, "").trim();
+  if (!f || !/[\p{L}\p{N}]/u.test(f)) return null;
+  const body = f
+    .split(/[\s\-‐‑–—]+/)
+    .filter(Boolean)
+    .map((w) => reEsc(w).replace(/['’]/g, "['’]"))
+    .join("[\\s\\-\\u2010\\u2011\\u2013]+");
+  return new RegExp(`(?<![${WORDCH}])(${body})(?:['’]s|s|es|['’])?(?![${WORDCH}])`, "giu");
+}
+
+/** A hyphenated word is ONE word (brand_family.ts splitsCompound, by characters): a match that covers only part of
+ * one - "Microsoft" in "Microsoft-heavy", "Jira" in "Jira-style" - is a different word that shares letters. */
+function splitsHyphenated(text: string, start: number, end: number): boolean {
+  const before = start >= 2 && HYPHEN.test(text[start - 1]) && ALNUM.test(text[start - 2]);
+  const after = end + 1 < text.length && HYPHEN.test(text[end]) && ALNUM.test(text[end + 1]);
+  return before || after;
+}
+
+export interface CharSpan {
+  line: number;
+  start: number;
+  end: number;
+}
+
+export interface BrandLines {
+  /** The form as given (as the coder wrote it). */
+  form: string;
+  /** The lines it is found on, ascending, each once. */
+  lines: number[];
+  /** Where on each line (character positions in displayLine(text)). */
+  spans: CharSpan[];
+}
+
+/**
+ * The lines on which each written brand form occurs (token-bounded, case set aside, plural and possessive tolerant,
+ * never part of a hyphenated word). Footer lines (a list of links) are not the answer naming a brand and are skipped.
+ * A form made only of everyday words counts only where the text keeps its capitals (everydayForm); `strong` = the
+ * forms of brands the coder recorded as recommended or the pick.
+ * Every occurrence of every form is found first, then claimed LONGEST FIRST: an occurrence overlapping a longer one
+ * already claimed is dropped, so a product name is never also counted as its shorter maker word on the same words.
+ * Aligned with `forms`.
+ */
+export function brandLines(lines: readonly { text: string; footer?: boolean }[], forms: readonly string[], strong: ReadonlySet<string> = new Set()): BrandLines[] {
+  const out: BrandLines[] = forms.map((form) => ({ form, lines: [], spans: [] }));
+  const pats = forms.map(formPattern);
+  const everyday = forms.map(everydayForm);
+  lines.forEach((l, li) => {
+    if (l.footer) return;
+    const text = displayLine(l.text);
+    const hits: { fi: number; start: number; end: number }[] = [];
+    pats.forEach((re, fi) => {
+      if (!re) return;
+      re.lastIndex = 0;
+      for (const m of text.matchAll(re)) {
+        const start = m.index!;
+        const end = start + m[1].length;
+        if (splitsHyphenated(text, start, start + m[0].length)) continue;
+        if (everyday[fi] && (!capitalsKept(forms[fi], m[1]) || (opensClause(text, start) && !strong.has(forms[fi]) && !allCapitalised(m[1])))) continue;
+        hits.push({ fi, start, end });
+      }
+    });
+    hits.sort((a, b) => b.end - b.start - (a.end - a.start) || a.start - b.start || a.fi - b.fi);
+    const taken: { start: number; end: number }[] = [];
+    for (const h of hits) {
+      if (taken.some((t) => h.start < t.end && t.start < h.end)) continue;
+      taken.push(h);
+      const o = out[h.fi];
+      if (!o.lines.includes(li)) o.lines.push(li);
+      o.spans.push({ line: li, start: h.start, end: h.end });
+    }
+  });
+  for (const o of out) {
+    o.lines.sort((a, b) => a - b);
+    o.spans.sort((a, b) => a.line - b.line || a.start - b.start);
+  }
+  return out;
+}
+
+/** Display text normalised the way locate compares (normForLocate), with each kept character's position. */
+function normMap(s: string): { norm: string; map: number[] } {
+  let norm = "";
+  const map: number[] = [];
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i].toLowerCase();
+    if (/['‘’‛′]/.test(c)) continue;
+    if (/[a-z0-9]/.test(c)) {
+      norm += c;
+      map.push(i);
+    } else if (norm.length && !norm.endsWith(" ")) {
+      norm += " ";
+      map.push(i);
+    }
+  }
+  if (norm.endsWith(" ")) {
+    norm = norm.slice(0, -1);
+    map.pop();
+  }
+  return { norm, map };
+}
+
+/**
+ * The characters a located wording covers on its line's display text: "exact" - the wording's words in a row;
+ * "words" - from the first to the last of its content stems, in order, the shortest such stretch. A "best" placement
+ * has no span (only part of the wording is there); null too when the wording cannot be found in the display text.
+ */
+export function wordingSpan(display: string, wording: string, how: LocateHow): { start: number; end: number } | null {
+  const { norm, map } = normMap(display);
+  const w = normForLocate(wording);
+  if (!w || !norm) return null;
+  if (how === "exact" || how === "words") {
+    const at = ` ${norm} `.indexOf(` ${w} `);
+    if (at >= 0) {
+      let end = map[at + w.length - 1] + 1;
+      // A wording that ends its sentence keeps the sentence's closing mark.
+      if (/[.!?]\s*$/.test(wording.replace(/\*+$/, "")) && /[.!?]/.test(display[end] ?? "")) end++;
+      return { start: map[at], end };
+    }
+  }
+  if (how !== "words") return null;
+  const need = stemSeq(w);
+  if (need.length === 0) return null;
+  // Tokens of the display with their stems and character positions.
+  const toks: { stem: string | null; start: number; end: number }[] = [];
+  for (const m of norm.matchAll(/[a-z0-9]+/g)) {
+    const st = stemSeq(m[0]);
+    toks.push({ stem: st[0] ?? null, start: map[m.index!], end: map[m.index! + m[0].length - 1] + 1 });
+  }
+  let best: { start: number; end: number } | null = null;
+  for (let i = 0; i < toks.length; i++) {
+    if (toks[i].stem !== need[0]) continue;
+    let k = 1;
+    let j = i;
+    for (let x = i + 1; x < toks.length && k < need.length; x++) if (toks[x].stem === need[k]) {
+      k++;
+      j = x;
+    }
+    if (k < need.length) continue;
+    const span = { start: toks[i].start, end: toks[j].end };
+    if (!best || span.end - span.start < best.end - best.start) best = span;
+  }
+  return best;
+}
+
+/** The citation URLs (0-based indexes) an answer's text points to next to a claim: a numbered mark on a line that is
+ * not a footer points to its URL; a link points to every cited URL of its site. */
+export function pointedUrls(text: string, citations: readonly string[] | null | undefined): Set<number> {
+  const cites = citations ?? [];
+  const out = new Set<number>();
+  const usedSites = new Set<string>();
+  for (const raw of (text ?? "").split(/\r?\n/)) {
+    const t = raw.trim();
+    if (!t || isEmptyLine(t)) continue;
+    const p = pointersOf(t, cites);
+    if ((p.marks.length || p.links.length) && isFooter(t)) continue;
+    for (const m of t.matchAll(MARK)) {
+      const n = Number(m[1]);
+      if (n >= 1 && n <= cites.length) out.add(n - 1);
+    }
+    for (const s of p.links) usedSites.add(s);
+  }
+  cites.forEach((u, i) => {
+    const s = siteOf(u);
+    if (s && usedSites.has(s)) out.add(i);
+  });
+  return out;
+}
+
 /* ------------------------------- one answer ------------------------------- */
 
 export interface AnswerTies {
@@ -290,19 +545,25 @@ export interface AnswerTies {
   rules: (LocatedTie | null)[];
   /** The deciding quote; null = not located (or no quote). */
   quote: LocatedTie | null;
+  /** Per brand form asked about (aligned with the `forms` given): the lines it is found on. */
+  brands: BrandLines[];
   lines: TieLine[];
 }
 
-/** The whole reading for one answer. */
+/** The whole reading for one answer. `forms` = the brand names as the coder wrote them (mentions and the pick);
+ * `strong` = those of them the coder framed recommended or made the pick (brandLines). */
 export function tiesOf(
   text: string,
   citations: readonly string[] | null | undefined,
   rules: readonly { condition: string; choice?: string | null; product?: string | null }[] | null | undefined,
-  quote: string | null | undefined
+  quote: string | null | undefined,
+  forms: readonly string[] = [],
+  strong: ReadonlySet<string> = new Set()
 ): AnswerTies {
   const read = readTies(text, citations);
   const prepared = prepareLines(read.lines);
-  const at = (loc: Located | null): LocatedTie | null => (loc ? { ...loc, sites: [...read.lines[loc.line].sites] } : null);
+  const sitesOfLine = (l: number) => read.lines[l]?.sites ?? [];
+  const at = (loc: Located | null): LocatedTie | null => (loc ? { ...loc, sites: attributedSites(sitesOfLine, [loc.line]) } : null);
   let prev: number | null = null;
   const out: (LocatedTie | null)[] = [];
   for (const r of rules ?? []) {
@@ -311,23 +572,28 @@ export function tiesOf(
     out.push(at(loc));
   }
   const q = quote && quote.trim() ? at(locate(prepared, quote)) : null;
-  return { style: read.style, used: read.used, rules: out, quote: q, lines: read.lines };
+  return { style: read.style, used: read.used, rules: out, quote: q, brands: brandLines(read.lines, forms, strong), lines: read.lines };
 }
 
 /* ------------------------------- the saved form ------------------------------- */
 
 /** One answer in the run's saved row: s = 0 none / 1 marks / 2 links; u = used site indexes; r = per rule
- * [line, how, site indexes] or null; q = the quote, the same. */
+ * [line, how, site indexes] or null; q = the quote, the same; l = [line, site indexes] for every line that points to
+ * a site; b = [form index, lines] for every brand form found on a line (a form absent = not found in the text). */
 export interface StoredAnswerTies {
   s: 0 | 1 | 2;
   u: number[];
   r: ([number, LocateHow, number[]] | null)[];
   q: [number, LocateHow, number[]] | null;
+  l?: [number, number[]][];
+  b?: [number, number[]][];
 }
 
 export interface StoredRunTies {
   answers: Record<string, StoredAnswerTies>;
   sites: string[];
+  /** Brand forms as written, indexed by the answers' `b`. */
+  forms?: string[];
 }
 
 const STYLE_CODE: Record<TieStyle, 0 | 1 | 2> = { none: 0, marks: 1, links: 2 };
@@ -346,12 +612,34 @@ export function encodeRunTies(items: readonly { id: string; ties: AnswerTies }[]
     }
     return i;
   };
+  const forms: string[] = [];
+  const formAt = new Map<string, number>();
+  const fidx = (s: string) => {
+    let i = formAt.get(s);
+    if (i === undefined) {
+      i = forms.length;
+      forms.push(s);
+      formAt.set(s, i);
+    }
+    return i;
+  };
   const loc = (t: LocatedTie | null): [number, LocateHow, number[]] | null => (t ? [t.line, t.how, t.sites.map(idx)] : null);
   const answers: Record<string, StoredAnswerTies> = {};
   for (const { id, ties } of [...items].sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))) {
-    answers[id] = { s: STYLE_CODE[ties.style], u: ties.used.map(idx), r: ties.rules.map(loc), q: loc(ties.quote) };
+    const l: [number, number[]][] = [];
+    ties.lines.forEach((ln, i) => {
+      if (ln.sites.length) l.push([i, ln.sites.map(idx)]);
+    });
+    const b: [number, number[]][] = [];
+    const seen = new Set<string>();
+    for (const bl of ties.brands ?? []) {
+      if (!bl.lines.length || seen.has(bl.form)) continue;
+      seen.add(bl.form);
+      b.push([fidx(bl.form), bl.lines]);
+    }
+    answers[id] = { s: STYLE_CODE[ties.style], u: ties.used.map(idx), r: ties.rules.map(loc), q: loc(ties.quote), l, b };
   }
-  return { answers, sites };
+  return { answers, sites, forms };
 }
 
 /** One answer's saved entry read back. */
@@ -360,6 +648,10 @@ export interface DecodedTies {
   used: string[];
   rules: (LocatedTie | null)[];
   quote: LocatedTie | null;
+  /** The sites each line points to (lines pointing nowhere are absent). */
+  lineSites: Map<number, string[]>;
+  /** Brand form as written -> the lines it is found on (a form absent = not found in the text). */
+  brands: Map<string, number[]>;
 }
 
 export function decodeAnswerTies(row: StoredRunTies, id: string): DecodedTies | null {
@@ -367,5 +659,7 @@ export function decodeAnswerTies(row: StoredRunTies, id: string): DecodedTies | 
   if (!a) return null;
   const site = (i: number) => row.sites[i];
   const loc = (t: [number, LocateHow, number[]] | null): LocatedTie | null => (t ? { line: t[0], how: t[1], sites: t[2].map(site) } : null);
-  return { style: STYLE_OF[a.s] ?? "none", used: a.u.map(site), rules: a.r.map(loc), quote: loc(a.q) };
+  const lineSites = new Map<number, string[]>((a.l ?? []).map(([l, s]) => [l, s.map(site)]));
+  const brands = new Map<string, number[]>((a.b ?? []).map(([f, ls]) => [row.forms?.[f] ?? "", ls]));
+  return { style: STYLE_OF[a.s] ?? "none", used: a.u.map(site), rules: a.r.map(loc), quote: loc(a.q), lineSites, brands };
 }

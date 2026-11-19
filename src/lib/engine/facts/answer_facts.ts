@@ -39,7 +39,7 @@ import { SCHEMA_FIELDS, schemaOf, type CodeSchema } from "../views";
 import type { AnswerCodes, DictionaryEntry, Intent } from "../../types";
 import type { CondStmt } from "./conditions";
 import { siteBoard, siteOwnerResolver, sourcesOf, type SourceRef } from "./sources";
-import { decodeAnswerTies, type LocateHow } from "./source_ties";
+import { attributedSites, decodeAnswerTies, type LocateHow } from "./source_ties";
 
 /* ------------------------------- question types ------------------------------- */
 
@@ -80,6 +80,16 @@ export interface NamedBrand {
   forms: string[];
   /** The forms of its mentions framed recommended, as written, deduplicated (the pick not counted). */
   recForms: string[];
+  /** Where the answer's text names it (source_ties.ts): the lines any of its written forms is found on and the sites
+   * those lines point to under the attribution rule (attributedSites - whole line), cited sites only. Absent =
+   * unknown (the tie style is "none", or no saved row); `lines` empty = named by the coder but not found in the text. */
+  at?: BrandAt;
+}
+
+/** The lines a brand (or the pick) sits on and the sites that count for it (source_ties.ts attributedSites). */
+export interface BrandAt {
+  lines: number[];
+  sites: string[];
 }
 
 export interface SentTo {
@@ -142,7 +152,17 @@ export interface AnswerFact {
    * price question. */
   line: string | null;
   engine: { id: string; vendor: string; tier: string; mode: string };
-  pick: { state: PickState; key: string | null; name: string | null; written: string | null; /** The run's product the pick names (products.ts, ruling 15); null = none or not attached. */ product?: string | null };
+  pick: {
+    state: PickState;
+    key: string | null;
+    name: string | null;
+    written: string | null;
+    /** The run's product the pick names (products.ts, ruling 15); null = none or not attached. */
+    product?: string | null;
+    /** Where the pick sits: the picked brand's lines and the deciding sentence's line, and the sites that count for
+     * them (attributedSites). Absent = unknown or no pick; `lines` empty = neither found in the text. */
+    at?: BrandAt;
+  };
   /** Every brand named, in order of first appearance (one entry per brand). */
   brands: NamedBrand[];
   /** Only the verdicts this question type asks. */
@@ -576,6 +596,17 @@ export function buildAnswerFacts(data: ViewData, opts: BuildOptions = {}): Answe
       const keep = (x: TieAt | null): TieAt | null => (x ? { ...x, sites: x.sites.filter((s) => cited.has(s)) } : null);
       f.quoteAt = keep(t.quote);
       if (f.rules && t.rules.length === f.rules.length) f.rules = f.rules.map((r, i) => ({ ...r, at: keep(t.rules[i]) }));
+      // Brands and the pick (the attribution rule: every site on a line it sits on, cited sites only).
+      const sitesOfLine = (l: number) => (t.lineSites.get(l) ?? []).filter((s) => cited.has(s));
+      for (const b of f.brands) {
+        const lines = [...new Set(b.forms.flatMap((form) => t.brands.get(form) ?? []))].sort((a, c) => a - c);
+        b.at = { lines, sites: attributedSites(sitesOfLine, lines) };
+      }
+      if (f.pick.state !== "none" && f.pick.key) {
+        const pb = f.brands.find((b) => b.key === f.pick.key);
+        const lines = [...new Set([...(pb?.at?.lines ?? []), ...(f.quoteAt ? [f.quoteAt.line] : [])])].sort((a, c) => a - c);
+        f.pick = { ...f.pick, at: { lines, sites: attributedSites(sitesOfLine, lines) } };
+      }
     }
   }
 
