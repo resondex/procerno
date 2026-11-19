@@ -1,4 +1,4 @@
-import type { WorkbenchView } from "@/lib/engine/workbench_rows";
+import { decodeFacts, R, type WorkbenchView } from "@/lib/engine/workbench_rows";
 import type { DataPoolKey } from "@/lib/engine/facts/measure_book";
 import { resolveSettings, type DimKey, type PivotSettings } from "./pivot_compute";
 
@@ -29,6 +29,8 @@ export interface LibEntry {
   desc: string;
   /** Everyday words a reader might type for it (search only). */
   keywords?: string[];
+  /** Shown only when some answer in its group points to its sources in the text (source_ties.ts). */
+  needsTies?: boolean;
 }
 
 /** The builder's entry: highlighted once any control is changed by hand. */
@@ -133,6 +135,9 @@ export const LIBRARY: LibEntry[] = [
   piv("sources_own_site", "Sources", "Whose own sites the AI cites", "what_to_buy", ["cites_site_of"], "brand", "none",
     "How often the AI cites each brand's own website when buyers ask which to get.",
     ["own site", "website", "brand site", "homepage", "official site", "source", "citation"]),
+  { ...piv("sources_in_text", "Sources", "Sources the AI points to in its text", "what_to_buy", ["cites", "cites_in_text"], "source", "none",
+    "Each site's share of the answers that cite a source, beside how often the answer points to it next to what it says - only answers that point to their sources in the text count for the second number.",
+    ["source", "sources", "citation", "cited", "in text", "inline", "pointed", "footnote", "link", "evidence"]), needsTies: true },
   piv("sources_engine", "Sources", "How often each assistant cites a source", "what_to_buy", ["cites_any"], "engine", "none",
     "Of the answers from assistants that search the web, how often each cites at least one source.",
     ["source", "citation", "cites", "search", "web", "links", "assistant"]),
@@ -170,6 +175,11 @@ export const entrySettings = (e: LibEntry): PivotSettings => ({
 export function entryAvailable(e: LibEntry, data: WorkbenchView | null): boolean {
   if (e.kind !== "pivot") return true;
   if (!data?.facts) return false;
+  if (e.needsTies) {
+    const facts = decodeFacts(data);
+    const any = facts.some((f, i) => data.prompts[data.facts[i][R.prompt]].pool === e.pool && !!f.ties && f.ties.style !== "none");
+    if (!any) return false;
+  }
   const s = entrySettings(e);
   const r = resolveSettings(s, data);
   return (

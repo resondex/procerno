@@ -26,6 +26,7 @@ const { cachedRunRevision } = await import(ROOT + "/src/lib/engine/run_revision.
 const { sharedAnalysisMap } = await import(ROOT + "/src/lib/engine/analysis_map.ts");
 const { buildStatRegistry } = await import(ROOT + "/src/lib/engine/stat_registry.ts");
 const { computeWorkbench } = await import(ROOT + "/src/lib/engine/workbench.ts");
+const { computeRunTies } = await import(ROOT + "/src/lib/engine/source_ties_run.ts");
 const { buildAnswerFacts } = await import(ROOT + "/src/lib/engine/facts/answer_facts.ts");
 const { factBook } = await import(ROOT + "/src/lib/engine/facts/fact.ts");
 const { parseFactId } = await import(ROOT + "/src/lib/engine/facts/statements.ts");
@@ -92,6 +93,11 @@ const FIXED: any[] = [
   { pool: "h2h", measures: ["h2h_you"], row: "source", col: "none" },
   { pool: "customers_worries", measures: ["cites"], row: "source", col: "worry" },
   { pool: "what_to_buy", measures: ["cites"], row: "source", col: "none", where: { dim: "vendor" } },
+  // Source ties (2026-11-19): the "points to" numbers by site, by AI company, and the deciding sentence by assistant.
+  { pool: "what_to_buy", measures: ["cites", "cites_in_text", "cites_unused"], row: "source", col: "none" },
+  { pool: "what_to_buy", measures: ["cites_in_text"], row: "source", col: "vendor" },
+  { pool: "what_to_buy", measures: ["pick_line_sourced"], row: "engine", col: "none" },
+  { pool: "h2h", measures: ["pick_line_sourced"], row: "rival", col: "mode" },
 ];
 if (FIXED.length < 20) throw new Error("fewer than 20 fixed built tables");
 
@@ -100,6 +106,9 @@ for (const project of projects) {
   const run = (await store.listRuns(project.id))[0];
   const data: any = await loadViewData(run, project, { setupDecision: true, judge: true });
   data.revision = await cachedRunRevision(run.id);
+  // The run's source ties (source_ties_run.ts), built in memory from the cited answers' bodies (nothing written): the
+  // test copy carries no saved rows until live is warmed, and the "points to" numbers need them.
+  data.sourceTies = (await computeRunTies(run, project, { dry: true }))!.row;
   const { view: map } = await sharedAnalysisMap(data, {});
   const reg = buildStatRegistry(map);
   const drawn = new Map<string, any[]>();
@@ -149,6 +158,10 @@ for (const project of projects) {
 
   const wb: any = computeWorkbench(data, {});
   for (const e of lib.LIBRARY) if (e.kind === "pivot" && lib.entryAvailable(e, wb)) check(wb, `library ${e.id}`, lib.entrySettings(e), "library");
+  // The ready-made "points to" table shows when any What to buy answer is readable, and hides on a payload with none.
+  const inText = lib.LIBRARY.find((e: any) => e.id === "sources_in_text");
+  if (!inText || !lib.entryAvailable(inText, wb)) fail(`${project.brand}: the "Sources the AI points to in its text" table is not shown`);
+  if (inText && lib.entryAvailable(inText, computeWorkbench({ ...data, sourceTies: null }, {}))) fail(`${project.brand}: the "points to" table shows with no saved source ties`);
   const vendor0 = wb.engines[0]?.vendor;
   for (const [i, t] of FIXED.entries()) {
     const s = { brand: null, arg: null, ...t, src: t.src === "@second" ? (wb.sources[1] ?? null) : (t.src ?? null), where: t.where ? { ...t.where, label: vendor0 } : null };

@@ -2169,6 +2169,110 @@ for (const project of (await store.listProjects()).filter((p: any) => !p.archive
   failures.push(...srcFail.map((f) => `sources: ${f}`));
 }
 
+// SOURCE TIES (2026-11-19, source_ties.ts / source_ties_run.ts): where each answer's TEXT points to its sources and
+// where each coded rule and the deciding quote sit. The test copy carries no saved rows until live is warmed and the
+// snapshot rebuilt, so the run's row is built in memory here (computeRunTies dry: the cited answers' bodies read,
+// nothing written) and given to the view data; when the copy DOES carry a saved row, it must equal the fresh build.
+// Then an independent recount per tracker on What to buy (ruling 7), straight from the test copy's responses.text /
+// citations and answer_codes rows - readTies / tiesOf on the raw text, never the saved row, the decoder or the fact
+// layer's attach - must equal the facts: cites_in_text and cites_unused for the five most cited sites, pick_line_sourced,
+// and, for the five conditions stated most among readable answers, cond_located / cond_sourced / cond_cites (its top
+// site). The condition's answers and each statement's rules come from conditions.ts (checked elsewhere); the positions
+// and sites are recomputed from the raw text.
+{
+  const { tiesOf } = await import(ROOT + "/src/lib/engine/facts/source_ties.ts");
+  const { computeRunTies, readRunTiesRaw } = await import(ROOT + "/src/lib/engine/source_ties_run.ts");
+  const { siteOf } = await import(ROOT + "/src/lib/engine/facts/sources.ts");
+  const tieFail: string[] = [];
+  const Better = (await import("better-sqlite3")).default;
+  const db = new Better(process.env.SQLITE_PATH!, { readonly: true, fileMustExist: true });
+  const tot = { trackers: 0, facts: 0, saved: 0 };
+  for (const project of (await store.listProjects()).filter((p: any) => !p.archived_at)) {
+    const run = (await store.listRuns(project.id))[0];
+    const data: any = await loadViewData(run, project, { setupDecision: true, judge: true });
+    if (!data) continue;
+    data.revision = await cachedRunRevision(run.id);
+    const built = await computeRunTies(run, project, { dry: true });
+    const saved = await readRunTiesRaw(project.id, run.id, data.source, data.revision);
+    if (saved.raw) {
+      tot.saved++;
+      if (saved.raw !== JSON.stringify(built!.row)) tieFail.push(`${project.brand}: the saved row differs from a fresh build`);
+    }
+    data.sourceTies = built!.row;
+    const set = buildAnswerFacts(data);
+    await attachConditions(set, data, { map: false });
+    const book = factBook(set);
+    const byId = new Map(set.facts.map((f: any) => [f.responseId, f]));
+    // Raw rows on What to buy that cite: text + citations + the coded rules and quote.
+    const wtbIntents = new Set(data.intents.filter((i: any) => i.stage === "discovery" || i.stage === "use_case").map((i: any) => i.id));
+    const wtbPrompts = new Set(data.prompts.filter((p: any) => p.intent_id && wtbIntents.has(p.intent_id)).map((p: any) => p.id));
+    const codeRows = new Map((db.prepare("SELECT response_id, outcome, top_pick, quote, decision_rules FROM answer_codes WHERE run_id = ? AND source = ?").all(run.id, data.source) as any[]).map((r) => [r.response_id, r]));
+    const core = (await import(ROOT + "/src/lib/engine/view_data.ts")).corePanel(data);
+    const raw = (db.prepare("SELECT id, prompt_id, model, citations, text FROM responses WHERE run_id = ?").all(run.id) as any[]).filter(
+      (r) => wtbPrompts.has(r.prompt_id) && codeRows.has(r.id) && core.has(r.model ?? run.model) && r.citations && JSON.parse(r.citations).length > 0
+    );
+    const readable: { id: string; cited: Set<string>; ties: any; code: any }[] = [];
+    for (const r of raw) {
+      const cites = JSON.parse(r.citations) as string[];
+      const cited = new Set(cites.map((u) => siteOf(u)).filter((x): x is string => !!x));
+      if (cited.size === 0) continue;
+      const code = codeRows.get(r.id);
+      const ties = tiesOf(r.text, cites, code.decision_rules ? JSON.parse(code.decision_rules) : null, code.quote);
+      if (ties.style === "none") continue;
+      readable.push({ id: r.id, cited, ties, code });
+    }
+    const usedOf = (x: any) => x.ties.used.filter((s: string) => x.cited.has(s));
+    const cnt = new Map<string, number>();
+    for (const x of readable) for (const s of x.cited) cnt.set(s, (cnt.get(s) ?? 0) + 1);
+    const top = [...cnt.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).slice(0, 5);
+    const cmp = (label: string, f: any, k: number, n: number) => {
+      tot.facts++;
+      if (f.k !== k || f.n !== n) tieFail.push(`${project.brand}: ${label} ${f.k}/${f.n}, recount ${k}/${n}`);
+    };
+    for (const [site] of top) {
+      cmp(`cites_in_text ${site}`, book.fact("cites_in_text", `ai/src:${site}`, WHAT_TO_BUY_ALL), readable.filter((x) => usedOf(x).includes(site)).length, readable.length);
+      const citing = readable.filter((x) => x.cited.has(site));
+      cmp(`cites_unused ${site}`, book.fact("cites_unused", `ai/src:${site}`, WHAT_TO_BUY_ALL), citing.filter((x) => !usedOf(x).includes(site)).length, citing.length);
+    }
+    // The pick: a coded pick (outcome pick with a top pick) - the answer facts' pick state is never "none" then.
+    const withPick = readable.filter((x) => x.code.outcome === "pick" && x.code.top_pick && x.ties.quote);
+    cmp("pick_line_sourced", book.fact("pick_line_sourced", "ai", WHAT_TO_BUY_ALL), withPick.filter((x) => x.ties.quote.sites.some((s: string) => x.cited.has(s))).length, withPick.length);
+    // Conditions: the five units stated most among readable What to buy answers (themes where the run has them).
+    const unitCount = new Map<string, number>();
+    for (const x of readable) for (const st of byId.get(x.id)?.conds ?? []) if (st.grouping === "theme" || st.grouping === "group") unitCount.set(st.unit, (unitCount.get(st.unit) ?? 0) + 1);
+    const themed = [...unitCount.keys()].some((u) => u.startsWith("t:"));
+    const units = [...unitCount.entries()].filter(([u]) => (themed ? u.startsWith("t:") : u.startsWith("g:"))).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).slice(0, 5);
+    for (const [unit] of units) {
+      // Per answer: its statements of the unit, each statement's rules located on the raw text.
+      const per = readable
+        .map((x) => {
+          const sts = (byId.get(x.id)?.conds ?? []).filter((st: any) => st.unit === unit);
+          if (!sts.length) return null;
+          const ats = sts.flatMap((st: any) => st.ruleIdx.map((i: number) => x.ties.rules[i]).filter(Boolean));
+          return { located: ats.length > 0, sites: new Set<string>(ats.flatMap((a: any) => a.sites.filter((s: string) => x.cited.has(s)))) };
+        })
+        .filter((v): v is { located: boolean; sites: Set<string> } => !!v);
+      const located = per.filter((v) => v.located);
+      cmp(`cond_located ${unit}`, book.fact("cond_located", `ai/cond:${unit}`, WHAT_TO_BUY_ALL), located.length, per.length);
+      cmp(`cond_sourced ${unit}`, book.fact("cond_sourced", `ai/cond:${unit}`, WHAT_TO_BUY_ALL), located.filter((v) => v.sites.size > 0).length, located.length);
+      const sc = new Map<string, number>();
+      for (const v of located) for (const s of v.sites) sc.set(s, (sc.get(s) ?? 0) + 1);
+      const topSite = [...sc.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))[0]?.[0];
+      if (topSite) cmp(`cond_cites ${unit} ${topSite}`, book.fact("cond_cites", `ai/src:${topSite}/cond:${unit}`, WHAT_TO_BUY_ALL), sc.get(topSite)!, located.length);
+    }
+    // A Claude search answer's text points nowhere: it is in no ties base (the tie is unknown, never "unsourced").
+    const claude = set.facts.filter((f: any) => f.engine.vendor === "Claude" && f.sources?.length);
+    if (claude.some((f: any) => f.ties?.style === "none" && (f.quoteAt !== undefined || f.sources.some((s: any) => s.used !== undefined))))
+      tieFail.push(`${project.brand}: a style-none answer carries positions or used flags`);
+    tot.trackers++;
+    console.log(`SOURCE TIES ${project.brand}: What to buy - ${readable.length} readable cited answers; ${top.length} sites, ${units.length} ${themed ? "reason themes" : "condition groups"} recounted`);
+  }
+  db.close();
+  console.log(`SOURCE TIES: ${tot.facts} recounted facts on ${tot.trackers} trackers (${tot.saved} with a saved row on the copy) - ${tieFail.length} failures`);
+  for (const f of tieFail) console.log(`  TIES ${f}`);
+  failures.push(...tieFail.map((f) => `source ties: ${f}`));
+}
+
 console.log(`\nSTEP 4 - the fact-built cards (every card kind - What to buy, switching, head-to-heads, What's popular, Premium vs basic, Habit, Value, both worries, looking around, Spotting the problem, Learning the category, What to look for, business case, expansion, alongside, answering a critic, the settled index - the rival cards inside them, and every By rival page): ${factCards.stats} numbers with counts and ${factCards.sentence} sentence numbers checked by fact id - ${factCards.equal} equal to their fact exactly, ${factCards.failures.length} failures; ${factCards.lists} lists checked against their selection`);
 console.log(`Product test (am43 / am44) in the fact layer's product grouping: ${productTestTotals.judged} names judged on six trackers, ${productTestTotals.differ} decided differently from the old test; ${productTestTotals.names} product names on the two cards and their rival cards checked against the grouping`);
 for (const l of productTestReport) console.log(`  ${l}`);

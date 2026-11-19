@@ -7,7 +7,9 @@
  * Only the fields the measures read are carried. Left out on purpose: brands outside of analysis among the brands
  * an answer names (ruling 8 - never a subject; the measures that read the bucket read only brands in analysis), the
  * written forms, conditions, pairings, decision rules and products (no Data page number reads them). The sites an
- * answer cites ride as indexes into `sources` (null = the assistant does not search), each site with its owners.
+ * answer cites ride as indexes into `sources` (null = the assistant does not search), each site with its owners;
+ * where the text points to them (`ties`, source_ties.ts) rides as the tie style, the cited sites pointed to next to a
+ * claim, and the sites the deciding sentence's line points to.
  */
 import type { AnswerFact, Bucket, NamedBrand, QuestionType } from "./facts/answer_facts";
 import { VERDICT_FIELDS, VERDICT_VALUES } from "./facts/basics";
@@ -55,7 +57,7 @@ export interface WbPrompt {
   cell: number;
 }
 
-/** [engine, prompt, response, pick, brands, args, verdicts, sent, price, sources] - see workbench.ts. */
+/** [engine, prompt, response, pick, brands, args, verdicts, sent, price, sources, ties] - see workbench.ts. */
 export type WbFact = [
   number,
   number,
@@ -67,8 +69,13 @@ export type WbFact = [
   [number[], number] | null,
   [number, number[]] | null,
   number[] | null,
+  WbTies | null,
 ];
-export const R = { engine: 0, prompt: 1, response: 2, pick: 3, brands: 4, args: 5, verdicts: 6, sent: 7, price: 8, sources: 9 } as const;
+/** [style 0 none / 1 marks / 2 links, used: indexes into `sources`, quote: indexes into `sources` its line points to
+ * (null = not located)]; the row's ties are null when the answer cites nothing or the run has no saved row. */
+export type WbTies = [number, number[], number[] | null];
+export const R = { engine: 0, prompt: 1, response: 2, pick: 3, brands: 4, args: 5, verdicts: 6, sent: 7, price: 8, sources: 9, ties: 10 } as const;
+const TIE_STYLE = ["none", "marks", "links"] as const;
 
 export interface WorkbenchView {
   runId: string;
@@ -126,6 +133,9 @@ export function decodeFacts(view: WorkbenchView): AnswerFact[] {
     const sent = r[R.sent];
     const price = r[R.price];
     const srcs = r[R.sources];
+    const tie = r[R.ties] ?? null;
+    const readable = !!tie && tie[0] !== 0;
+    const usedSet = new Set((tie?.[1] ?? []).map((i) => view.sources[i]));
     return {
       responseId: view.responseIds[r[R.response]],
       promptId: String(r[R.prompt]),
@@ -151,7 +161,9 @@ export function decodeFacts(view: WorkbenchView): AnswerFact[] {
       pairings: null,
       rules: null,
       conds: null,
-      sources: srcs ? srcs.map((i) => ({ site: view.sources[i], owners: (view.sourceOwner[i] ?? []).map((j) => B[j].key) })) : null,
+      sources: srcs ? srcs.map((i) => ({ site: view.sources[i], owners: (view.sourceOwner[i] ?? []).map((j) => B[j].key), ...(readable ? { used: usedSet.has(view.sources[i]) } : {}) })) : null,
+      ties: tie ? { style: TIE_STYLE[tie[0]] ?? "none", used: [...usedSet] } : null,
+      ...(readable ? { quoteAt: tie![2] ? { line: 0, how: "exact" as const, sites: tie![2].map((i) => view.sources[i]) } : null } : {}),
     };
   });
   memo.set(view, out);

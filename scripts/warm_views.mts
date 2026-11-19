@@ -18,7 +18,8 @@
  * Opus write (~6 cents) - so a deploy that changed no brief wording warms
  * written for $0, and a wording deploy pays what the first click would
  * have. Pass --no-written to skip that part. Before the passes it runs the site owner check on each tracker's
- * shown run (site_owner.ts prewarmSiteOwners): never-checked sites cost one gpt-6-luna call per ~40 (pennies).
+ * shown run (site_owner.ts prewarmSiteOwners): never-checked sites cost one gpt-6-luna call per ~40 (pennies); and it
+ * saves where each answer's text points to its sources (source_ties_run.ts prewarmSourceTies - no model, no spend).
  */
 import fs from "node:fs";
 
@@ -66,6 +67,26 @@ for (const project of projects) {
     if (w.failed > 0) process.exitCode = 1;
   } catch (e) {
     console.log(`[sites] ${project.brand}: FAILED (${e instanceof Error ? e.message.slice(0, 80) : e})`);
+    process.exitCode = 1;
+  }
+}
+
+// Where each answer's text points to its sources (source_ties_run.ts), also BEFORE the view passes: the workbench's
+// key carries the saved row's hash. No model, no spend - one read of the cited answers' bodies when the row is absent.
+const { prewarmSourceTies } = await import(process.cwd() + "/src/lib/engine/source_ties_run.ts");
+for (const project of projects) {
+  const source = await store.getCodesSource(project.id);
+  if (!source) continue;
+  const runs = await store.listRuns(project.id);
+  let run = runs.find((r: { status: string }) => r.status === "complete") ?? null;
+  if (!run) for (const r of runs) if ((await store.countAnswerCodes(r.id, source)) > 0) { run = r; break; }
+  if (!run) continue;
+  const t0 = Date.now();
+  try {
+    const t = await prewarmSourceTies(run, project);
+    console.log(`[ties] ${project.brand}: ${t?.wrote ? `${t.read} cited answers read, row written` : "already saved"} (${((Date.now() - t0) / 1000).toFixed(1)}s)`);
+  } catch (e) {
+    console.log(`[ties] ${project.brand}: FAILED (${e instanceof Error ? e.message.slice(0, 80) : e})`);
     process.exitCode = 1;
   }
 }

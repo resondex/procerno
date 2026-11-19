@@ -8,6 +8,8 @@ import { RESOLVE_VERSION, expandCoNamed, writtenNames } from "./brand_resolve";
 import { ENGINES, engineFacets, type EngineFacets } from "./providers";
 import type { ConditionKeysCache } from "./condition_groups";
 import { loadSiteOwnerInputs, siteOwnerStamp, type SiteOwnerLoad } from "./site_owner";
+import { readRunTiesRaw, sourceTiesStamp } from "./source_ties_run";
+import type { StoredRunTies } from "./facts/source_ties";
 import type { AnswerCodes, DictionaryEntry, Intent, Project, Prompt, Run } from "../types";
 
 /**
@@ -52,6 +54,9 @@ export interface ViewData {
    * entered and the run's saved model check, resolved to entry ids - loaded only for views that opt in
    * (ViewExtras.siteOwners); absent = the name match alone. */
   siteOwners?: SiteOwnerLoad;
+  /** The run's saved source ties (source_ties_run.ts: which sources each answer's text points to and where each rule
+   * sits) - loaded only for views that opt in (ViewExtras.sourceTies); absent or null = unknown (no saved row). */
+  sourceTies?: StoredRunTies | null;
   /** Context-judge verdicts (matchKey -> maker) for names the dictionary
    * cannot place - loaded only for views that opt in. */
   judged?: Map<string, string>;
@@ -75,6 +80,9 @@ export interface ViewExtras {
   /** The site owners a person entered and the run's saved model check (site_owner.ts) - only for views that read
    * whose own site a source is (the workbench). Their stamp rides the key (siteOwnerStamp). */
   siteOwners?: boolean;
+  /** The run's saved source ties (source_ties_run.ts) - only for views that read them (the workbench). The saved
+   * row's hash rides the key (sourceTiesStamp); one cache read, never the answers' bodies. */
+  sourceTies?: boolean;
 }
 
 /** One coded answer in a view's pool, with its cell and engine. */
@@ -419,6 +427,7 @@ export async function loadViewData(
     ...(codeGroups !== undefined && { codeGroups }),
   };
   if (opts.siteOwners) data.siteOwners = await loadSiteOwnerInputs(project, run.id, dictionary);
+  if (opts.sourceTies) data.sourceTies = (await readRunTiesRaw(project.id, run.id, source, await cachedRunRevision(run.id))).row;
   if (opts.judge) {
     const jkey = `${key}:judge`;
     const primed = judgeMemo.get(jkey, () =>
@@ -479,6 +488,7 @@ export async function cachedView<T>(
   if (opts.codeGroups) extras.push(await store.getCodeGroups(project.id));
   if (opts.judge) extras.push(`ctx:${CONTEXT_JUDGE_VERSION}:${CONTEXT_JUDGE_MODEL}`);
   if (opts.siteOwners) extras.push(await siteOwnerStamp(project.id, run.id));
+  if (opts.sourceTies) extras.push(await sourceTiesStamp(project.id, run.id, source, rev));
   // Every view resolves names through brand_resolve; its version re-keys them all.
   extras.push(`resolve:${RESOLVE_VERSION}`);
   const projectHash = createHash("sha256")

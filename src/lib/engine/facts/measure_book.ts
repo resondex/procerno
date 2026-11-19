@@ -20,7 +20,8 @@
  *
  * Besides the fixed measures, four take a parameter in the subject (fact.ts parses it):
  *  - an argument: "<subject>/arg:<code>";
- *  - a source (a site the answer cites, sources.ts): "<subject>/src:<site>" - never with an argument;
+ *  - a source (a site the answer cites, sources.ts): "<subject>/src:<site>" - never with an argument, allowed with a
+ *    condition ("ai/src:<site>/cond:<units>", cond_cites);
  *  - a condition: "<subject>/cond:<units>[>to:<key>][>card:<name key>][@<slice>]" (layer 1's statements);
  *  - a slice: "ai/slice:<slice>" (slices.ts) - the share of the scope's answers in the slice.
  * And any measure can be counted on a slice of a scope (Scope.when): a side of "What the answer weighs", the answers
@@ -319,6 +320,8 @@ const argues = (f: AnswerFact, c: MeasureCtx) => !!c.arg && (f.args ?? []).inclu
 const cited = (f: AnswerFact) => (f.sources?.length ?? 0) > 0;
 /** The answer cites the measure's site. */
 const citesSite = (f: AnswerFact, c: MeasureCtx) => !!c.src && !!f.sources?.some((s) => s.site === c.src);
+/** The answer's text is readable for source ties (source_ties.ts): it cites something and points with marks or links. */
+const readable = (f: AnswerFact) => cited(f) && !!f.ties && f.ties.style !== "none";
 /** The answer's statements of the measure's condition (to-filter applied). */
 const condStmts = (f: AnswerFact, c: MeasureCtx) => (c.cond ? (f.conds ?? []).filter((s) => c.cond!.units.has(s.unit) && (!c.cond!.to || s.toKeys.includes(c.cond!.to))) : []);
 /** The answer states the measure's condition (and is in its numerator slice). */
@@ -329,6 +332,9 @@ const condTo = (f: AnswerFact, c: MeasureCtx) => new Set(condStmts(f, c).flatMap
 export const cardKey = (c: string) => famTokens(c).join(" ") || c.trim().toLowerCase();
 /** The products the answer's statements of the condition name, by name key. */
 const condCards = (f: AnswerFact, c: MeasureCtx) => new Set(condStmts(f, c).flatMap((s) => s.cards.filter((x) => x.trim()).map(cardKey)));
+/** A readable answer stating the condition whose statements carry a position (source_ties.ts). */
+const condReadable = (f: AnswerFact, c: MeasureCtx) => readable(f) && states(f, c) && condStmts(f, c).every((s) => !!s.at);
+const condLocated = (f: AnswerFact, c: MeasureCtx) => condStmts(f, c).some((s) => !!s.at?.located);
 /** Condition measures are legal wherever decision rules are coded. */
 const RULE_TYPES: readonly QuestionType[] = ["discovery", "use_case", "social_validation", "premium_worth", "repertoire", "comparison_entity", "comparison_class", "switching", "looking_around", "pricing", "objections", "churn_triggers", "renewal", "expansion", "ecosystem"];
 const verdict = (id: string, name: string, legal: readonly QuestionType[], field: keyof AnswerFact["verdicts"], values: string[]): Measure => ({
@@ -551,6 +557,39 @@ export const MEASURES: readonly Measure[] = [
   { id: "cites_site_of", name: "Cites the brand's own site", subject: "brand", legal: ALL, base: cited, hit: (f, c) => !!f.sources?.some((s) => s.owners.some((o) => isSubj(c, o))), print: "whole" },
   { id: "cites_a_brand_site", name: "Cites a brand's own site", subject: "ai", legal: ALL, base: cited, hit: (f) => !!f.sources?.some((s) => s.owners.length > 0), print: "whole" },
 
+  /* -- where the text points to its sources (source_ties.ts). Readable = the answer cites at least one source and its
+   * text points with numbered marks or links; an answer whose text points nowhere (the Claude search engines) is in
+   * no base - its tie is unknown, never "unsourced". A source is tied to the whole LINE it is marked on. -- */
+  {
+    id: "cites_in_text",
+    name: "Points to the site in its text, next to a claim",
+    subject: "ai",
+    src: true,
+    legal: ALL,
+    base: readable,
+    hit: (f, c) => !!c.src && !!f.ties?.used.includes(c.src),
+    print: "whole",
+  },
+  {
+    id: "cites_unused",
+    name: "Returns the site but never points to it in its text",
+    subject: "ai",
+    src: true,
+    legal: ALL,
+    base: (f, c) => readable(f) && citesSite(f, c),
+    hit: (f, c) => !f.ties?.used.includes(c.src ?? ""),
+    print: "whole",
+  },
+  {
+    id: "pick_line_sourced",
+    name: "The line the deciding sentence sits on points to a source",
+    subject: "ai",
+    legal: PICK_TYPES,
+    base: (f) => readable(f) && f.pick.state !== "none" && !!f.quoteAt,
+    hit: (f) => (f.quoteAt?.sites.length ?? 0) > 0,
+    print: "whole",
+  },
+
   /* -- conditions (layer 1's statements; ruling 4: of ALL the answers in the scope; ruling 10: one question-type
    * scope at a time - a scope pooling question types is refused) -- */
   { id: "cond_share", name: "States the condition", subject: "ai", cond: true, legal: RULE_TYPES, base: all, hit: states, print: "whole" },
@@ -583,6 +622,29 @@ export const MEASURES: readonly Measure[] = [
     legal: RULE_TYPES,
     base: (f, c) => states(f, c) && condCards(f, c).size > 0,
     hit: (f, c) => condCards(f, c).has(c.cond!.card ?? ""),
+    print: "whole",
+  },
+  /* -- conditions and their sources (source_ties.ts): among readable answers stating the condition -- */
+  { id: "cond_located", name: "Of the readable answers stating the condition, a rule of it is found in the text", subject: "ai", cond: true, legal: RULE_TYPES, base: condReadable, hit: condLocated, print: "whole" },
+  {
+    id: "cond_sourced",
+    name: "Of the readable answers whose statement of the condition is found in the text, its line points to a source",
+    subject: "ai",
+    cond: true,
+    legal: RULE_TYPES,
+    base: (f, c) => condReadable(f, c) && condLocated(f, c),
+    hit: (f, c) => condStmts(f, c).some((s) => !!s.at?.sourced),
+    print: "whole",
+  },
+  {
+    id: "cond_cites",
+    name: "Of the readable answers whose statement of the condition is found in the text, its line points to the site",
+    subject: "ai",
+    cond: true,
+    src: true,
+    legal: RULE_TYPES,
+    base: (f, c) => condReadable(f, c) && condLocated(f, c),
+    hit: (f, c) => !!c.src && condStmts(f, c).some((s) => !!s.at?.sites.includes(c.src!)),
     print: "whole",
   },
 ];
@@ -734,6 +796,9 @@ export const DATA_MEASURES: readonly DataMeasure[] = [
   { ...dm("cites_when_other_picked", "cites_when_other_picked", "brand", "Sources", "Cites this source, when another brand is the pick", "Of the answers that cite at least one source and pick another brand in analysis, the share that cite this site."), src: true },
   dm("cites_site_of", "cites_site_of", "brand", "Sources", "Cites the brand's own site", "Of the answers that cite at least one source, the share that cite the brand's own site."),
   dm("cites_a_brand_site", "cites_a_brand_site", "ai", "Sources", "Cites a brand's own site", "Of the answers that cite at least one source, the share that cite the own site of any brand in analysis."),
+  { ...dm("cites_in_text", "cites_in_text", "ai", "Sources", "Points to this source in the text", "Of the answers that cite at least one source and point to their sources in the text, the share that point to this site next to what they say. Answers that only list their sources are left out."), src: true },
+  { ...dm("cites_unused", "cites_unused", "ai", "Sources", "Returned but never pointed to", "Of the answers that cite this site and point to their sources in the text, the share that never point to it next to what they say."), src: true },
+  dm("pick_line_sourced", "pick_line_sourced", "ai", "Sources", "The deciding sentence has a source", "Of the answers that point to their sources in the text and make a pick, the share whose deciding sentence sits on a line that points to a source."),
 ];
 
 export const DATA_MEASURE_BY_ID: ReadonlyMap<string, DataMeasure> = new Map(DATA_MEASURES.map((m) => [m.id, m]));

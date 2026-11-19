@@ -26,6 +26,9 @@ export interface SourceRef {
   site: string;
   /** The dictionary entry ids of the brands in analysis whose own site it is, in board order; [] = nobody's. */
   owners: string[];
+  /** The answer's text points to it on a line that is not a footer of links (source_ties.ts): true / false when the
+   * tie style is readable (marks or links); absent when it is "none" or unknown. */
+  used?: boolean;
 }
 
 /** Where a site's owners come from (siteOwnerResolver); null = nobody's by every rule. */

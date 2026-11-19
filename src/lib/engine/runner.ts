@@ -11,6 +11,7 @@ import {
 import { analyzePromptHealth } from "./prompt_health";
 import { prewarmContextVerdicts } from "./context_judge";
 import { prewarmSiteOwners } from "./site_owner";
+import { prewarmSourceTies } from "./source_ties_run";
 import { prewarmWrittenBriefs, writtenBriefsEntitled } from "./brief_writer";
 import { queueUnresolvedNames, runPostQueueSteps } from "./dict_queue";
 import { queueJudgedForms } from "./judged_forms";
@@ -630,6 +631,14 @@ export async function finalizeRun(runId: string): Promise<void> {
     if (sw.judged > 0 || sw.failed > 0) console.log(`site owner check: ${sw.judged} judged, ${sw.cached} cached, ${sw.failed} left of ${sw.sites} sites`);
   } catch (err) {
     console.error("site owner check failed:", err);
+  }
+  // Where each answer's text points to its sources (source_ties_run.ts): read once from the cited answers' bodies and
+  // saved, so the Data page's "points to this source" numbers never read a body. No model, no spend.
+  try {
+    const st = await prewarmSourceTies(run, project);
+    if (st?.wrote) console.log(`source ties: ${st.read} cited answers read`);
+  } catch (err) {
+    console.error("source ties failed:", err);
   }
   // The question check, then - on a tracker's first wave - the wording
   // review: one suggested replacement per flagged wording, and with two

@@ -22,7 +22,10 @@
  *    grouping and themes by attachConditions (conditions.ts, async - it reads the shared run themes);
  *  - the sites it cites (`sources`, sources.ts): null when the assistant does not search, else one entry per
  *    distinct site with the brands in analysis whose own site it is (what a person entered, else the saved model
- *    check - both in `data.siteOwners` when the view loads them - else the name match).
+ *    check - both in `data.siteOwners` when the view loads them - else the name match);
+ *  - where its text points to those sites (`ties`, each source's `used`, each rule's `at`, the deciding quote's
+ *    `quoteAt` - source_ties.ts), read from the run's saved row (`data.sourceTies`, source_ties_run.ts) when the view
+ *    loads it; absent = unknown.
  *
  * buildAnswerFacts is pure: reads ViewData, writes nothing, calls no model. Built beside the existing counters;
  * nothing on screen reads it yet.
@@ -36,6 +39,7 @@ import { SCHEMA_FIELDS, schemaOf, type CodeSchema } from "../views";
 import type { AnswerCodes, DictionaryEntry, Intent } from "../../types";
 import type { CondStmt } from "./conditions";
 import { siteBoard, siteOwnerResolver, sourcesOf, type SourceRef } from "./sources";
+import { decodeAnswerTies, type LocateHow } from "./source_ties";
 
 /* ------------------------------- question types ------------------------------- */
 
@@ -106,6 +110,17 @@ export interface RuleFact {
   choiceKey: string | null;
   /** "you" = the tracker; "other" = another brand in analysis; null = not a brand in analysis. */
   side: "you" | "other" | null;
+  /** Where the rule sits in the answer's text (source_ties.ts): its line, how it was found and the sites that line
+   * points to. Absent = unknown (the answer's tie style is "none", or no saved row); null = the style is readable but
+   * the rule was not located. */
+  at?: TieAt | null;
+}
+
+/** A located line and the sites it points to (source_ties.ts). */
+export interface TieAt {
+  line: number;
+  how: LocateHow;
+  sites: string[];
 }
 
 export interface AnswerFact {
@@ -147,6 +162,12 @@ export interface AnswerFact {
   /** The sites the answer cites, one entry per distinct site in order of first citation (sources.ts); null = the
    * assistant does not search (its engine mode is not search); [] = a search assistant that cited nothing. */
   sources: SourceRef[] | null;
+  /** How the answer's text points to the sites it cites (source_ties.ts): "marks" / "links" readable, "none" = the
+   * text points nowhere (the tie is unknown, never "unsourced"); `used` = the cited sites pointed to on a line that is
+   * not a footer of links. null = the answer cites nothing, or the run has no saved row. */
+  ties?: { style: "marks" | "links" | "none"; used: string[] } | null;
+  /** Where the deciding quote sits (as RuleFact.at): absent = unknown, null = readable but not located. */
+  quoteAt?: TieAt | null;
   /** The coded quote (the phrase the answer's verdict rests on), as coded. */
   quote?: string;
   /** Question type detail's "how they solve it" groups of an adjacent-routed awareness answer's quote, one per grouping
@@ -535,6 +556,27 @@ export function buildAnswerFacts(data: ViewData, opts: BuildOptions = {}): Answe
       sources: facets.mode === "search" ? sourcesOf(at.citations, ownersOf) : null,
       quote: c.quote ?? "",
     };
+  }
+
+  // Where the text points (source_ties.ts), from the run's saved row - only answers that cite something. A cited
+  // site counts as used when a non-footer line points to it (a pointer to a site the answer does not cite is left
+  // out: on the test copy none exist; the same for a rule's or the quote's line). A row whose rule count does not match the coded rules is read as unknown.
+  if (data.sourceTies) {
+    const row = data.sourceTies;
+    for (const f of facts) {
+      if (!f.sources?.length) continue;
+      const t = decodeAnswerTies(row, f.responseId);
+      if (!t) continue;
+      const cited = new Set(f.sources.map((s) => s.site));
+      const used = t.used.filter((s) => cited.has(s));
+      f.ties = { style: t.style, used };
+      if (t.style === "none") continue;
+      const usedSet = new Set(used);
+      f.sources = f.sources.map((s) => ({ ...s, used: usedSet.has(s.site) }));
+      const keep = (x: TieAt | null): TieAt | null => (x ? { ...x, sites: x.sites.filter((s) => cited.has(s)) } : null);
+      f.quoteAt = keep(t.quote);
+      if (f.rules && t.rules.length === f.rules.length) f.rules = f.rules.map((r, i) => ({ ...r, at: keep(t.rules[i]) }));
+    }
   }
 
   // Companies: each brand in analysis under its dictionary parent, or its own name when it has none.

@@ -18,7 +18,7 @@ export type { WbBrand, WbEngine, WbFact, WbPrompt, WorkbenchView } from "./workb
  * it with the measure's own base and numerator.
  *
  * What a row carries is what the measures read (workbench_rows.ts decodes it back into an AnswerFact):
- *   [engine, prompt, response, pick, brands, args, verdicts, sent, price, sources]
+ *   [engine, prompt, response, pick, brands, args, verdicts, sent, price, sources, ties]
  *  - pick: index into `brands` of the pick (any bucket - ruling 8 reads the brand's bucket); -1 = no pick;
  *  - brands: [index, bits] for every brand IN ANALYSIS the answer names, in order of first appearance (bits: 1
  *    recommended - a pick counts, ruling 6 -, 2 named as one to avoid); brands outside of analysis are left out
@@ -29,7 +29,10 @@ export type { WbBrand, WbEngine, WbFact, WbPrompt, WorkbenchView } from "./workb
  *  - price: null = not a price question, else [0 a rival / 1 only your own option / 2 nowhere (ruling 3), the rivals
  *    it recommends instead];
  *  - sources: null = the assistant does not search, else the indexes into `sources` of the sites it cites (one per
- *    distinct site, facts/sources.ts); `sourceOwner` says whose own site each is (none, one or several brands).
+ *    distinct site, facts/sources.ts); `sourceOwner` says whose own site each is (none, one or several brands);
+ *  - ties: null = the answer cites nothing or the run has no saved source ties (source_ties_run.ts), else [style 0
+ *    none / 1 marks / 2 links, the cited sites its text points to next to a claim, the sites the deciding sentence's
+ *    line points to (null = not located)] - indexes into `sources`. The decoded quote line number is not carried.
  *
  * The first version's rollups (rows / extra / doubt / codes) are gone: nothing read them.
  */
@@ -154,6 +157,13 @@ export function computeWorkbench(data: ViewData, request: ViewRequest = {}): Wor
       f.sent ? [f.sent.brands.map((b) => brandIdx.get(b.key)!), f.sent.own.length] : null,
       f.price ? [f.price.bucket === "rival" ? 0 : f.price.bucket === "own" ? 1 : 2, f.price.rivals.map((r) => brandIdx.get(r.key)!)] : null,
       f.sources ? f.sources.map((x) => srcIdx.get(x.site)!) : null,
+      f.ties
+        ? [
+            f.ties.style === "marks" ? 1 : f.ties.style === "links" ? 2 : 0,
+            f.ties.used.map((x) => srcIdx.get(x)!).filter((i) => i !== undefined),
+            f.quoteAt ? f.quoteAt.sites.filter((x) => srcIdx.has(x)).map((x) => srcIdx.get(x)!) : null,
+          ]
+        : null,
     ];
     responseIds.push(f.responseId);
     return row;
@@ -209,8 +219,11 @@ export function computeWorkbench(data: ViewData, request: ViewRequest = {}): Wor
 // wb9 (2026-11-19): a site belongs to several brands (sourceOwner is a list per site), and whose it is comes from
 // what a person entered, else the saved model check (engine/site_owner.ts), else the name match - both records ride
 // the key (cachedView's siteOwners extra).
-const WORKBENCH_VERSION = "wb9";
+// wb10 (2026-11-19): where each answer's text points to its sources (source_ties.ts) - the tie style, the cited sites
+// pointed to next to a claim, the deciding sentence's line; the run's saved source ties ride the key (cachedView's
+// sourceTies extra).
+const WORKBENCH_VERSION = "wb10";
 export function computeWorkbenchCached(run: Run, project: Project, request: ViewRequest = {}): Promise<WorkbenchView | null> {
   const r = requestOf(request);
-  return cachedView("workbench", WORKBENCH_VERSION, run, project, (d) => computeWorkbench(d, r), { judge: true, setupDecision: true, siteOwners: true }, r);
+  return cachedView("workbench", WORKBENCH_VERSION, run, project, (d) => computeWorkbench(d, r), { judge: true, setupDecision: true, siteOwners: true, sourceTies: true }, r);
 }
