@@ -563,7 +563,8 @@ export const MEASURES: readonly Measure[] = [
 
   /* -- where the text points to its sources (source_ties.ts). Readable = the answer cites at least one source and its
    * text points with numbered marks or links; an answer whose text points nowhere (the Claude search engines) is in
-   * no base - its tie is unknown, never "unsourced". A source is tied to the whole LINE it is marked on. -- */
+   * no base - its tie is unknown, never "unsourced". Which sources count for what is source_ties.ts attribute (own
+   * sentence or cell; the paragraph or row reading only where the marks sit at its end). -- */
   {
     id: "cites_in_text",
     name: "Points to the site in its text, next to a claim",
@@ -586,7 +587,7 @@ export const MEASURES: readonly Measure[] = [
   },
   {
     id: "pick_line_sourced",
-    name: "The line the deciding sentence sits on points to a source",
+    name: "A source counts for the deciding sentence",
     subject: "ai",
     legal: PICK_TYPES,
     base: (f) => readable(f) && f.pick.state !== "none" && !!f.quoteAt,
@@ -594,12 +595,12 @@ export const MEASURES: readonly Measure[] = [
     print: "whole",
   },
   /* -- brands, recommendations and the pick and their sources (Tyler 2026-11-19: computed, no coded field): a brand's
-   * lines are the lines that name it, the pick's add its deciding sentence; a source counts for the whole line
-   * (source_ties.ts attributedSites). The base keeps only readable answers where the brand (or the pick) was found
+   * lines are the lines that name it, the pick's add its deciding sentence; which sources count for each is
+   * source_ties.ts attribute. The base keeps only readable answers where the brand (or the pick) was found
    * on a line - a brand named by the coder but not found in the text is in no base. -- */
   {
     id: "rec_sourced",
-    name: "Of the readable answers recommending the brand, found in the text, a line naming it points to a source",
+    name: "Of the readable answers recommending the brand, found in the text, a source counts for where it is named",
     subject: "brand",
     legal: ALL,
     base: (f, c) => readable(f) && recAt(f, c).length > 0,
@@ -608,7 +609,7 @@ export const MEASURES: readonly Measure[] = [
   },
   {
     id: "rec_cites",
-    name: "Of the readable answers recommending the brand, found in the text, a line naming it points to the site",
+    name: "Of the readable answers recommending the brand, found in the text, the site counts for where it is named",
     subject: "brand",
     src: true,
     legal: ALL,
@@ -618,7 +619,7 @@ export const MEASURES: readonly Measure[] = [
   },
   {
     id: "pick_sourced",
-    name: "Of the readable answers picking the brand, the pick found in the text, a line it sits on points to a source",
+    name: "Of the readable answers picking the brand, the pick found in the text, a source counts for where it sits",
     subject: "brand",
     legal: PICK_TYPES,
     base: (f, c) => readable(f) && picks(f, c) && (f.pick.at?.lines.length ?? 0) > 0,
@@ -627,7 +628,7 @@ export const MEASURES: readonly Measure[] = [
   },
   {
     id: "pick_cites",
-    name: "Of the readable answers picking the brand, the pick found in the text, a line it sits on points to the site",
+    name: "Of the readable answers picking the brand, the pick found in the text, the site counts for where it sits",
     subject: "brand",
     src: true,
     legal: PICK_TYPES,
@@ -637,7 +638,7 @@ export const MEASURES: readonly Measure[] = [
   },
   {
     id: "named_sourced",
-    name: "Of the readable answers naming the brand, found in the text, a line naming it points to a source",
+    name: "Of the readable answers naming the brand, found in the text, a source counts for where it is named",
     subject: "brand",
     legal: ALL,
     base: (f, c) => readable(f) && namedAt(f, c).length > 0,
@@ -683,7 +684,7 @@ export const MEASURES: readonly Measure[] = [
   { id: "cond_located", name: "Of the readable answers stating the condition, a rule of it is found in the text", subject: "ai", cond: true, legal: RULE_TYPES, base: condReadable, hit: condLocated, print: "whole" },
   {
     id: "cond_sourced",
-    name: "Of the readable answers whose statement of the condition is found in the text, its line points to a source",
+    name: "Of the readable answers whose statement of the condition is found in the text, a source counts for it",
     subject: "ai",
     cond: true,
     legal: RULE_TYPES,
@@ -693,7 +694,7 @@ export const MEASURES: readonly Measure[] = [
   },
   {
     id: "cond_cites",
-    name: "Of the readable answers whose statement of the condition is found in the text, its line points to the site",
+    name: "Of the readable answers whose statement of the condition is found in the text, the site counts for it",
     subject: "ai",
     cond: true,
     src: true,
@@ -853,11 +854,11 @@ export const DATA_MEASURES: readonly DataMeasure[] = [
   dm("cites_a_brand_site", "cites_a_brand_site", "ai", "Sources", "Cites a brand's own site", "Of the answers that cite at least one source, the share that cite the own site of any brand in analysis."),
   { ...dm("cites_in_text", "cites_in_text", "ai", "Sources", "Points to this source in the text", "Of the answers that cite at least one source and point to their sources in the text, the share that point to this site next to what they say. Answers that only list their sources are left out."), src: true },
   { ...dm("cites_unused", "cites_unused", "ai", "Sources", "Returned but never pointed to", "Of the answers that cite this site and point to their sources in the text, the share that never point to it next to what they say."), src: true },
-  dm("pick_line_sourced", "pick_line_sourced", "ai", "Sources", "The deciding sentence has a source", "Of the answers that point to their sources in the text and make a pick, the share whose deciding sentence sits on a line that points to a source."),
-  dm("rec_sourced", "rec_sourced", "brand", "Sources", "Its recommendation has a source", "Of the answers that recommend the brand and cite sources we can read line by line, the share where a line naming the brand points to a source. Answers where the brand's name is not found in the text are left out."),
-  { ...dm("rec_cites", "rec_cites", "brand", "Sources", "Its recommendation cites this source", "Of the answers that recommend the brand and cite sources we can read line by line, the share where a line naming the brand points to this site."), src: true },
-  dm("pick_sourced", "pick_sourced", "brand", "Sources", "Its pick has a source", "Of the answers that pick the brand and cite sources we can read line by line, the share where a line naming the brand, or the deciding sentence, points to a source."),
-  { ...dm("pick_cites", "pick_cites", "brand", "Sources", "Its pick cites this source", "Of the answers that pick the brand and cite sources we can read line by line, the share where a line naming the brand, or the deciding sentence, points to this site."), src: true },
+  dm("pick_line_sourced", "pick_line_sourced", "ai", "Sources", "The deciding sentence has a source", "Of the answers that point to their sources in the text and make a pick, the share where a source counts for the deciding sentence (marked on its own sentence, or at the end of its paragraph)."),
+  dm("rec_sourced", "rec_sourced", "brand", "Sources", "Its recommendation has a source", "Of the answers that recommend the brand and cite sources we can read line by line, the share where a source counts for a sentence (or table cell) naming the brand. Answers where the brand's name is not found in the text are left out."),
+  { ...dm("rec_cites", "rec_cites", "brand", "Sources", "Its recommendation cites this source", "Of the answers that recommend the brand and cite sources we can read line by line, the share where this site counts for a sentence (or table cell) naming the brand."), src: true },
+  dm("pick_sourced", "pick_sourced", "brand", "Sources", "Its pick has a source", "Of the answers that pick the brand and cite sources we can read line by line, the share where a source counts for a sentence naming the brand, or for the deciding sentence."),
+  { ...dm("pick_cites", "pick_cites", "brand", "Sources", "Its pick cites this source", "Of the answers that pick the brand and cite sources we can read line by line, the share where this site counts for a sentence naming the brand, or for the deciding sentence."), src: true },
 ];
 
 export const DATA_MEASURE_BY_ID: ReadonlyMap<string, DataMeasure> = new Map(DATA_MEASURES.map((m) => [m.id, m]));

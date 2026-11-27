@@ -39,7 +39,7 @@ import { SCHEMA_FIELDS, schemaOf, type CodeSchema } from "../views";
 import type { AnswerCodes, DictionaryEntry, Intent } from "../../types";
 import type { CondStmt } from "./conditions";
 import { siteBoard, siteOwnerResolver, sourcesOf, type SourceRef } from "./sources";
-import { attributedSites, decodeAnswerTies, type LocateHow } from "./source_ties";
+import { decodeAnswerTies, mergeAttributions, type LocateHow, type TieKind } from "./source_ties";
 
 /* ------------------------------- question types ------------------------------- */
 
@@ -81,15 +81,18 @@ export interface NamedBrand {
   /** The forms of its mentions framed recommended, as written, deduplicated (the pick not counted). */
   recForms: string[];
   /** Where the answer's text names it (source_ties.ts): the lines any of its written forms is found on and the sites
-   * those lines point to under the attribution rule (attributedSites - whole line), cited sites only. Absent =
-   * unknown (the tie style is "none", or no saved row); `lines` empty = named by the coder but not found in the text. */
+   * that count for its occurrences under the attribution rule (source_ties.ts attribute - own sentence or cell, or
+   * the paragraph / row reading), cited sites only. Absent = unknown (the tie style is "none", or no saved row);
+   * `lines` empty = named by the coder but not found in the text. */
   at?: BrandAt;
 }
 
-/** The lines a brand (or the pick) sits on and the sites that count for it (source_ties.ts attributedSites). */
+/** The lines a brand (or the pick) sits on and the sites that count for it (source_ties.ts attribute). */
 export interface BrandAt {
   lines: number[];
   sites: string[];
+  /** How close the closest of its sites sits (source_ties.ts TieKind); null = none counts. */
+  tie?: TieKind | null;
 }
 
 export interface SentTo {
@@ -120,17 +123,19 @@ export interface RuleFact {
   choiceKey: string | null;
   /** "you" = the tracker; "other" = another brand in analysis; null = not a brand in analysis. */
   side: "you" | "other" | null;
-  /** Where the rule sits in the answer's text (source_ties.ts): its line, how it was found and the sites that line
-   * points to. Absent = unknown (the answer's tie style is "none", or no saved row); null = the style is readable but
+  /** Where the rule sits in the answer's text (source_ties.ts): its line, how it was found and the sites that count
+   * for it (attribute). Absent = unknown (the answer's tie style is "none", or no saved row); null = the style is readable but
    * the rule was not located. */
   at?: TieAt | null;
 }
 
-/** A located line and the sites it points to (source_ties.ts). */
+/** A located line and the sites that count for what sits there (source_ties.ts attribute). */
 export interface TieAt {
   line: number;
   how: LocateHow;
   sites: string[];
+  /** How close the closest of its sites sits; null = none counts. */
+  tie?: TieKind | null;
 }
 
 export interface AnswerFact {
@@ -160,7 +165,7 @@ export interface AnswerFact {
     /** The run's product the pick names (products.ts, ruling 15); null = none or not attached. */
     product?: string | null;
     /** Where the pick sits: the picked brand's lines and the deciding sentence's line, and the sites that count for
-     * them (attributedSites). Absent = unknown or no pick; `lines` empty = neither found in the text. */
+     * them (mergeAttributions of the two). Absent = unknown or no pick; `lines` empty = neither found in the text. */
     at?: BrandAt;
   };
   /** Every brand named, in order of first appearance (one entry per brand). */
@@ -593,19 +598,27 @@ export function buildAnswerFacts(data: ViewData, opts: BuildOptions = {}): Answe
       if (t.style === "none") continue;
       const usedSet = new Set(used);
       f.sources = f.sources.map((s) => ({ ...s, used: usedSet.has(s.site) }));
-      const keep = (x: TieAt | null): TieAt | null => (x ? { ...x, sites: x.sites.filter((s) => cited.has(s)) } : null);
+      const keep = (x: TieAt | null): TieAt | null => {
+        if (!x) return null;
+        const sites = x.sites.filter((s) => cited.has(s));
+        return { ...x, sites, tie: sites.length ? x.tie ?? null : null };
+      };
       f.quoteAt = keep(t.quote);
       if (f.rules && t.rules.length === f.rules.length) f.rules = f.rules.map((r, i) => ({ ...r, at: keep(t.rules[i]) }));
-      // Brands and the pick (the attribution rule: every site on a line it sits on, cited sites only).
-      const sitesOfLine = (l: number) => (t.lineSites.get(l) ?? []).filter((s) => cited.has(s));
+      // Brands and the pick (the attribution rule, as saved per brand form: a brand found through several forms takes
+      // the union of their sites and the closest tie; cited sites only). The pick: its brand's and its deciding
+      // sentence's, merged.
       for (const b of f.brands) {
-        const lines = [...new Set(b.forms.flatMap((form) => t.brands.get(form) ?? []))].sort((a, c) => a - c);
-        b.at = { lines, sites: attributedSites(sitesOfLine, lines) };
+        const parts = b.forms.map((form) => t.brands.get(form)).filter((x): x is NonNullable<typeof x> => !!x);
+        const lines = [...new Set(parts.flatMap((p) => p.lines))].sort((a, c) => a - c);
+        const m = mergeAttributions(parts.map((p) => ({ sites: p.sites.filter((s) => cited.has(s)), tie: p.tie })));
+        b.at = { lines, sites: m.sites, tie: m.tie };
       }
       if (f.pick.state !== "none" && f.pick.key) {
         const pb = f.brands.find((b) => b.key === f.pick.key);
         const lines = [...new Set([...(pb?.at?.lines ?? []), ...(f.quoteAt ? [f.quoteAt.line] : [])])].sort((a, c) => a - c);
-        f.pick = { ...f.pick, at: { lines, sites: attributedSites(sitesOfLine, lines) } };
+        const m = mergeAttributions([pb?.at ? { sites: pb.at.sites, tie: pb.at.tie ?? null } : null, f.quoteAt ? { sites: f.quoteAt.sites, tie: f.quoteAt.tie ?? null } : null]);
+        f.pick = { ...f.pick, at: { lines, sites: m.sites, tie: m.tie } };
       }
     }
   }

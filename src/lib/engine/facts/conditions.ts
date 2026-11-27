@@ -67,8 +67,8 @@ export interface CondStmt {
   keys: string[];
   /** The answer's decision rules the statement comes from (indexes into the answer's coded rules, in order). */
   ruleIdx: number[];
-  /** Where those rules sit in the answer's text (source_ties.ts): whether any was located, whether a located rule's
-   * line points to a source, and the union of the sites the located rules' lines point to. Absent = unknown (the
+  /** Where those rules sit in the answer's text (source_ties.ts): whether any was located, whether a source counts
+   * for a located rule (source_ties.ts attribute), and the union of the sites that count for the located rules. Absent = unknown (the
    * answer cites nothing, its tie style is "none", or the run has no saved source ties). */
   at?: { located: boolean; sourced: boolean; sites: string[] };
 }

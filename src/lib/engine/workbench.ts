@@ -22,7 +22,7 @@ export type { WbBrand, WbEngine, WbFact, WbPrompt, WorkbenchView } from "./workb
  *  - pick: index into `brands` of the pick (any bucket - ruling 8 reads the brand's bucket); -1 = no pick;
  *  - brands: [index, bits, sites?] for every brand IN ANALYSIS the answer names, in order of first appearance (bits:
  *    1 recommended - a pick counts, ruling 6 -, 2 named as one to avoid, 4 found on a line of the text); `sites` (only
- *    when found) = indexes into `sources` of the sites its lines point to (source_ties.ts attributedSites); brands
+ *    when found) = indexes into `sources` of the sites that count for it (source_ties.ts attribute); brands
  *    outside of analysis are left out (ruling 8: never a subject, never a row);
  *  - args: argument or topic indexes; verdicts: one per VERDICT_FIELDS, -1 = not asked, else the value's index;
  *  - sent: null = not asked, else [brands in analysis it sends the buyer to, how many of the tracker's own other

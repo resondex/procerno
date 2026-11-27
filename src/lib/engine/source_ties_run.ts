@@ -6,7 +6,7 @@ import type { Project, Run } from "../types";
 
 /**
  * Which sources each answer's text points to, and where each coded rule and the deciding quote sit
- * (facts/source_ties.ts) - read ONCE per run and saved, never in the view path. The views load response META only
+ * (facts/source_ties.ts, and the sources that count for each under the attribution rule) - read ONCE per run and saved, never in the view path. The views load response META only
  * (the Supabase egress rule); reading the ties needs the answer BODIES, so this module reads them here, for the
  * coded answers that cite at least one URL, in pages, and writes one compact row per
  * (project, run, codes source, data revision):
@@ -21,7 +21,11 @@ import type { Project, Run } from "../types";
 // st1 (2026-11-19): first reader. Bump when the reader's output changes meaning for identical text.
 // st2 (2026-11-19): each line's sites (`l`) and the lines each brand form the coder wrote is found on (`b`, forms
 // interned in the row's `forms`) - the brand and pick attribution (facts/answer_facts.ts).
-export const TIES_VERSION = "st2";
+// st3 (2026-11-26): the source location rules (Tyler, CODING_DECISIONS.md "Source location rules"): a source counts
+// for its own sentence or table cell, for the whole paragraph only when its marks sit at the paragraph's end, for the
+// whole row in a one-product-per-row table when only the last cell is marked. Rules and the quote carry their tie,
+// each brand form its own sites and tie (`b`).
+export const TIES_VERSION = "st3";
 const CACHE_TTL_MS = 100 * 365 * 24 * 3600 * 1000;
 /** Bodies per read. */
 const PAGE = 300;

@@ -13,11 +13,12 @@
  *
  * Every brand's framing, the pick, the owners of each site and where each brand / rule / quote sits come from the
  * fact layer's one record for the answer (facts/answer_facts.ts buildAnswerFacts) - never re-derived here. Which
- * sources count for what is source_ties.ts attributedSites (the attribution rule - whole line today).
+ * sources count for what is source_ties.ts attribute (the attribution rule: own sentence or cell, the paragraph or
+ * row reading - CODING_DECISIONS.md "Source location rules").
  */
 import { store } from "../store";
 import { buildAnswerFacts, type AnswerFact } from "./facts/answer_facts";
-import { attributedSites, displayLine, pointedUrls, tiesOf, wordingSpan, type LocateHow, type TieStyle } from "./facts/source_ties";
+import { displayLine, mergeAttributions, pointedUrls, tiesOf, wordingSpan, type LocateHow, type TieKind, type TieStyle } from "./facts/source_ties";
 import { buildRunTies, codedForms, strongForms } from "./source_ties_run";
 import { siteOf } from "./facts/sources";
 import { cachedContextVerdicts } from "./context_judge";
@@ -249,6 +250,10 @@ export function buildOverlay(inp: OverlayInput): OverlayRecord {
     return { site, owner: owners.includes(targetKey) ? "you" : owners.length ? "rival" : null, ownerName: owners.length ? owners.map(nameOf).join(", ") : null };
   };
   const sitesOfLine = (l: number) => (ties.lines[l]?.sites ?? []).filter((s) => cited.has(s));
+  const citedOnly = (a: { sites: string[]; tie: TieKind | null }) => {
+    const sites = a.sites.filter((s) => cited.has(s));
+    return { sites, tie: sites.length ? a.tie : null };
+  };
 
   // Brands: the fact's (framing, order, the pick); where each sits from the fact's attach when readable, else from
   // the same reader in memory (positions are read whatever the style; only the sites need a readable style).
@@ -259,6 +264,7 @@ export function buildOverlay(inp: OverlayInput): OverlayRecord {
   const framingOf = (b: AnswerFact["brands"][number]): Framing => (b.negative ? "negative" : b.recommended ? "recommended" : "named");
   const brands: OverlayBrand[] = f.brands.map((b) => {
     const lines = b.at ? b.at.lines : [...new Set(b.forms.flatMap((form) => formLines.get(form)?.lines ?? []))].sort((x, y) => x - y);
+    const fromForms = () => mergeAttributions(b.forms.map((form) => formLines.get(form)).map((x) => (x ? citedOnly({ sites: x.sites ?? [], tie: x.tie ?? null }) : null))).sites;
     return {
       name: b.written || b.name,
       entry: b.name,
@@ -267,7 +273,7 @@ export function buildOverlay(inp: OverlayInput): OverlayRecord {
       isPick: b.key === pickKey,
       mentioned: b.mentioned,
       lines,
-      sites: readable ? (b.at ? b.at.sites : attributedSites(sitesOfLine, lines)) : null,
+      sites: readable ? (b.at ? b.at.sites : fromForms()) : null,
     };
   });
 
@@ -280,7 +286,7 @@ export function buildOverlay(inp: OverlayInput): OverlayRecord {
       product: r.product,
       line: t ? t.line : null,
       how: t ? t.how : null,
-      sites: readable && t ? attributedSites(sitesOfLine, [t.line]) : null,
+      sites: readable && t ? citedOnly(t).sites : null,
     };
   });
 
@@ -309,7 +315,7 @@ export function buildOverlay(inp: OverlayInput): OverlayRecord {
     return {
       text,
       footer: l.footer,
-      sites: readable ? attributedSites(sitesOfLine, [li]).map(siteRef) : null,
+      sites: readable ? sitesOfLine(li).map(siteRef) : null,
       brandSpans,
       ruleSpans,
       quoteSpan,
@@ -320,13 +326,16 @@ export function buildOverlay(inp: OverlayInput): OverlayRecord {
 
   const pickBrand = brands.find((b) => b.isPick) ?? null;
   const pickLines = pickBrand ? [...new Set([...pickBrand.lines, ...(quoteLoc ? [quoteLoc.line] : [])])] : [];
+  const pickFact = f.brands.find((b) => b.key === pickKey);
+  const pickBrandAt = pickFact ? mergeAttributions(pickFact.forms.map((form) => formLines.get(form)).map((x) => (x ? citedOnly({ sites: x.sites ?? [], tie: x.tie ?? null }) : null))) : null;
+
   const pick = pickKey
     ? {
         name: f.pick.written ?? f.pick.name ?? "",
         quote: inp.quote,
         line: quoteLoc ? quoteLoc.line : null,
-        quoteSites: readable && quoteLoc ? attributedSites(sitesOfLine, [quoteLoc.line]) : null,
-        sites: readable ? (f.pick.at ? f.pick.at.sites : attributedSites(sitesOfLine, pickLines)) : null,
+        quoteSites: readable && quoteLoc ? citedOnly(quoteLoc).sites : null,
+        sites: readable ? (f.pick.at ? f.pick.at.sites : mergeAttributions([pickBrandAt, quoteLoc ? citedOnly(quoteLoc) : null]).sites) : null,
       }
     : null;
 
@@ -366,7 +375,7 @@ export function buildOverlay(inp: OverlayInput): OverlayRecord {
       `${f.argsKind === "topics" ? " (topics)" : ""} and the price and spec flags.`,
     "Read mechanically, with no model: where each brand's name, each rule's wording and the deciding sentence sit in the text (matched by their words), " +
       (how ? `and the sources each line points to, from ${how}.` : "and nothing about sources: " + (search ? TIE_NONE_SENTENCE : NO_SEARCH_SENTENCE)),
-    "A source counts for everything on the line it is marked on, not a phrase inside it. Where each argument is made is not yet coded, so arguments are shown for the whole answer.",
+    "A source counts for the sentence it is marked on (or its table cell); marks only at the very end of a paragraph count for the whole paragraph, and a mark only in the last cell of a one-product-per-row table counts for the row. Nothing carries between lines. Where each argument is made is not yet coded, so arguments are shown for the whole answer.",
   ].join(" ");
 
   const engine = ENGINES.find((e) => e.id === f.engine.id);

@@ -5,7 +5,8 @@
  *
  *  1. The reader on small made-up texts: numbered marks, links (with tracking parameters and trailing punctuation),
  *     a bare URL, a footer of links, a mark out of range, a mark in the middle of a line, a table separator row, the
- *     three locate methods, the rules' order for a wording on two lines, and an unlocated wording.
+ *     three locate methods, the rules' order for a wording on two lines, an unlocated wording, and the attribution
+ *     rule (paragraph and sentence citation, marks after a period, bullets, tables by row and by column, ties).
  *  2. A fixed answer from the test copy (Jira, response 28606ca1): every rule's line and sites, the used sites and the
  *     deciding quote, exactly as read by hand.
  *  3. The saved row on a COPY of the test db in a temporary folder (the test copy itself is never written), every
@@ -127,8 +128,81 @@ const ok = (label: string, cond: boolean, detail = "") => {
   eq("brand lines: ...counted when every word is capitalised", bl(["Kettle Brand Honey Dijon - sweet."], ["Kettle Brand"]), [["Kettle Brand", [0]]]);
   eq("brand lines: ® dropped like the display text", bl(["The American Express® Gold Card earns points."], ["American Express® Gold Card"]), [["American Express® Gold Card", [0]]]);
   eq("display line: marks, links and markers out, table cells apart", [T.displayLine("- **Jira** — best overall.[9][10]"), T.displayLine("| Asana | Teams | [asana.com](https://asana.com/x) |"), T.displayLine("Use it ([nerdwallet.com](https://nerdwallet.com/a)).")], ["Jira — best overall.", "Asana · Teams", "Use it."]);
-  eq("attribution: whole line, line order then pointer order", T.attributedSites((l: number) => (l === 3 ? ["b.com", "a.com"] : l === 1 ? ["a.com"] : []), [3, 1, 3]), ["a.com", "b.com"]);
+  eq("saved form round-trips with tie labels", back.rules.map((r: any) => r && [r.line, r.how, r.sites, r.tie]), [[3, "exact", [], null], null]);
+
   eq("saved form: an absent answer", T.decodeAnswerTies(row, "zz"), null);
+
+  // THE ATTRIBUTION RULE (2026-11-26, CODING_DECISIONS.md "Source location rules").
+  const C = ["https://a.com/1", "https://b.com/2", "https://c.com/3"];
+  const tr = (text: string, conds: string[], forms: string[] = [], quote: string | null = null) => T.tiesOf(text, C, conds.map((condition) => ({ condition, choice: "X" })), quote, forms);
+  const st = (t: any, i: number) => (t.rules[i] ? [t.rules[i].sites, t.rules[i].tie] : null);
+  {
+    const t = tr("First thing here for teams. Second thing follows. Third bit ends it.[1][2]", ["First thing here for teams", "Third bit ends it"]);
+    eq("paragraph citation: the line's mode", t.lines[0].mode, "paragraph");
+    eq("paragraph citation: an item in the first sentence - paragraph tie", st(t, 0), [["a.com", "b.com"], "paragraph"]);
+    eq("paragraph citation: an item in the last sentence - sentence tie", st(t, 1), [["a.com", "b.com"], "sentence"]);
+  }
+  {
+    // The owner's shape: "s s s.[1] s s s. RULE. s s s[2]" - the rule's sentence has no mark, so nothing.
+    const t = tr("Alpha one two three.[1] Beta four five six. Rule seven eight nine. Gamma ten eleven twelve[2]", ["Rule seven eight nine", "Beta four five six", "Gamma ten eleven twelve", "Alpha one two three"]);
+    eq("mid-paragraph mark: sentence mode", t.lines[0].mode, "sentence");
+    eq("mid-paragraph mark: the rule's sentence gets nothing", st(t, 0), [[], null]);
+    eq("mid-paragraph mark: an unmarked sentence gets nothing", st(t, 1), [[], null]);
+    eq("mid-paragraph mark: the end mark counts for its own sentence only", st(t, 2), [["b.com"], "sentence"]);
+    eq("mid-paragraph mark: the first mark for the first sentence", st(t, 3), [["a.com"], "sentence"]);
+  }
+  {
+    const t = tr("What I'd buy: store brands for salsa.[3] For plain potato chips, I'd buy the store brand first.", ["store brands for salsa", "plain potato chips"]);
+    eq("a mark right after a period belongs to the sentence before", [st(t, 0), st(t, 1)], [[["c.com"], "sentence"], [[], null]]);
+  }
+  {
+    const t = tr("Pick the card [1] for frequent travel abroad. Another sentence follows here.", ["frequent travel abroad", "Another sentence"]);
+    eq("a mid-sentence mark counts for the whole sentence", [st(t, 0), st(t, 1)], [[["a.com"], "sentence"], [[], null]]);
+  }
+  {
+    const t = T.tiesOf("Use a flat-rate card for most people. Then compare the fees. ([b.com](https://b.com/x))", [], [{ condition: "flat-rate card", choice: "X" }, { condition: "compare the fees", choice: "X" }], null);
+    eq("ChatGPT-style link at the end of a paragraph: paragraph mode", [t.lines[0].mode, st(t, 0), st(t, 1)], ["paragraph", [["b.com"], "paragraph"], [["b.com"], "sentence"]]);
+    const u = T.tiesOf("Use a flat-rate card for most people. ([a.com](https://a.com/x)) Then compare the fees.", [], [{ condition: "flat-rate card", choice: "X" }, { condition: "compare the fees", choice: "X" }], null);
+    eq("ChatGPT-style link after a period, mid paragraph: the sentence before", [u.lines[0].mode, st(u, 0), st(u, 1)], ["sentence", [["a.com"], "sentence"], [[], null]]);
+  }
+  {
+    const t = tr("Intro with no marks.\n- **Trello** - small teams with simple boards. Less for complex work.[2]\n- Next bullet for big teams.", ["small teams with simple boards", "big teams"], ["Trello"]);
+    eq("a bullet is its own line (paragraph reading inside it)", [t.rules[0].line, st(t, 0), st(t, 1)], [1, [["b.com"], "paragraph"], [[], null]]);
+    eq("a bullet: the brand in its first sentence - paragraph tie", t.brands.map((b: any) => [b.form, b.sites, b.tie]), [["Trello", ["b.com"], "paragraph"]]);
+  }
+  {
+    const t = tr(
+      "| Card | Best for | Why consider it |\n|---|---|---|\n| Venture X | best overall value and simplicity | lounges and credits [1] |\n| Sapphire Reserve | dining and travel | strong points [2] |",
+      ["best overall value and simplicity", "lounges and credits"],
+      ["Venture X", "Sapphire Reserve"]
+    );
+    eq("one product per row, marks only in the last cell: row mode", t.lines.map((l: any) => l.mode), ["plain", "row", "row"]);
+    eq("row reading: an item in another cell - row tie", st(t, 0), [["a.com"], "row"]);
+    eq("row reading: an item in the last cell - cell tie", st(t, 1), [["a.com"], "cell"]);
+    eq("row reading: each row's brand its own row's sites", t.brands.map((b: any) => [b.form, b.sites, b.tie]), [["Venture X", ["a.com"], "row"], ["Sapphire Reserve", ["b.com"], "row"]]);
+  }
+  {
+    const t = tr(
+      "| Consideration | Linear | Jira |\n|---|---|---|\n| Reporting | simple tracking only | stronger complex reporting[1] |\n| UX | fast and clean[2] | steeper learning curve[3] |",
+      ["simple tracking only", "stronger complex reporting", "fast and clean", "steeper learning curve"],
+      ["Linear", "Jira"]
+    );
+    eq("one product per column: always the cell", t.lines.map((l: any) => l.mode), ["plain", "cells", "cells"]);
+    eq("one product per column: the other brand's cell gets nothing", st(t, 0), [[], null]);
+    eq("one product per column: the marked cell", st(t, 1), [["a.com"], "cell"]);
+    eq("a row with marks in two cells: each cell its own", [st(t, 2), st(t, 3)], [[["b.com"], "cell"], [["c.com"], "cell"]]);
+  }
+  {
+    // The saved form round trip carries the tie labels, rules, quote and brands.
+    const t = tr("Alpha one two three.[1] Beta four five six.\n- **Gamma** wins for big teams.[2]", ["Alpha one two three", "Beta four five six"], ["Gamma"], "Gamma wins for big teams.");
+    const r2 = T.encodeRunTies([{ id: "x", ties: t }]);
+    const d = T.decodeAnswerTies(r2, "x");
+    eq("saved form: rules with ties", d.rules.map((r: any) => [r.line, r.sites, r.tie]), [[0, ["a.com"], "sentence"], [0, [], null]]);
+    eq("saved form: the quote with its tie", [d.quote.line, d.quote.sites, d.quote.tie], [1, ["b.com"], "sentence"]);
+    eq("saved form: a brand's sites and tie", [...d.brands.entries()], [["Gamma", { lines: [1], sites: ["b.com"], tie: "sentence" }]]);
+    eq("merge: union and the closest tie", T.mergeAttributions([{ sites: ["a.com"], tie: "row" }, { sites: [], tie: null }, { sites: ["b.com", "a.com"], tie: "paragraph" }]), { sites: ["a.com", "b.com"], tie: "paragraph" });
+    eq("no fallbacks on these lines", t.fallbacks, 0);
+  }
 }
 
 /* ------------------------------- 2. the fixed answer ------------------------------- */
@@ -154,6 +228,7 @@ const EXAMPLE = "28606ca1-72af-404d-be60-8d3a13e23b8e";
     eq("example: ClickUp bullet with ordio.com and forbes.com", [line(7), sites(7)], [9, ["forbes.com", "ordio.com"]]);
     for (const i of [8, 9, 10, 11]) eq(`example: rule ${i + 1} in the Bottom line paragraph, no source`, [line(i), sites(i)], [10, []]);
     eq("example: every rule located", t.rules.every(Boolean), true);
+    eq("example: the ties (one-sentence lines with end marks - sentence)", t.rules.map((x: any) => x.tie), ["sentence", null, null, null, null, "sentence", "sentence", "sentence", null, null, null, null]);
     eq("example: the deciding quote in the Bottom line paragraph, no source", t.quote ? [t.quote.line, t.quote.sites] : null, [10, []]);
   }
 }

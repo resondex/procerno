@@ -2240,10 +2240,11 @@ for (const project of (await store.listProjects()).filter((p: any) => !p.archive
     cmp("pick_line_sourced", book.fact("pick_line_sourced", "ai", WHAT_TO_BUY_ALL), withPick.filter((x) => x.ties.quote.sites.some((s: string) => x.cited.has(s))).length, withPick.length);
     // Brands, recommendations and the pick (rec_sourced / rec_cites / pick_sourced / pick_cites / named_sourced): each
     // brand's lines recounted on the raw text from the coder's written forms (brandLines inside tiesOf), its sources
-    // the cited sites on those lines (whole line); framing and the pick are the coded answer's (the fact's).
+    // the cited sites the attribution rule gives its occurrences (tiesOf's per-form sites, never the saved row); the
+    // pick's add its deciding sentence's; framing and the pick are the coded answer's (the fact's).
     {
       const linesOf = (x: any, forms: string[]) => [...new Set(x.ties.brands.filter((b: any) => forms.includes(b.form)).flatMap((b: any) => b.lines))] as number[];
-      const sitesOn = (x: any, lines: number[]) => new Set<string>(lines.flatMap((l) => x.ties.lines[l].sites.filter((s: string) => x.cited.has(s))));
+      const sitesOf = (x: any, forms: string[]) => new Set<string>(x.ties.brands.filter((b: any) => forms.includes(b.form)).flatMap((b: any) => (b.sites ?? []).filter((s: string) => x.cited.has(s))));
       const recCount = new Map<string, number>();
       for (const x of readable) for (const b of byId.get(x.id)?.brands ?? []) if (b.recommended && b.bucket === "in_analysis") recCount.set(b.key, (recCount.get(b.key) ?? 0) + 1);
       const T = set.target.key;
@@ -2253,7 +2254,7 @@ for (const project of (await store.listProjects()).filter((p: any) => !p.archive
           const b = byId.get(x.id)?.brands.find((y: any) => y.key === key);
           if (!b) return null;
           const lines = linesOf(x, b.forms);
-          return { b, lines, sites: sitesOn(x, lines), x };
+          return { b, lines, sites: sitesOf(x, b.forms), x };
         }).filter(Boolean) as any[];
         const named = per.filter((p) => p.lines.length > 0);
         const rec = named.filter((p) => p.b.recommended);
@@ -2269,7 +2270,8 @@ for (const project of (await store.listProjects()).filter((p: any) => !p.archive
           .map((x) => {
             const b = byId.get(x.id)!.brands.find((y: any) => y.key === key);
             const lines = [...new Set([...(b ? linesOf(x, b.forms) : []), ...(x.ties.quote ? [x.ties.quote.line] : [])])];
-            return { lines, sites: sitesOn(x, lines) };
+            const sites = new Set<string>([...(b ? sitesOf(x, b.forms) : []), ...(x.ties.quote ? x.ties.quote.sites.filter((s: string) => x.cited.has(s)) : [])]);
+            return { lines, sites };
           })
           .filter((p) => p.lines.length > 0);
         cmp(`pick_sourced ${key}`, book.fact("pick_sourced", key, WHAT_TO_BUY_ALL), picks.filter((p) => p.sites.size > 0).length, picks.length);
