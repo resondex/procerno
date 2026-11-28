@@ -8,10 +8,17 @@ import { refreshBrandObservations, refreshObservedAliases } from "./observations
 import { queueJudgedForms } from "./judged_forms";
 import { getDictionarySuggestions } from "./dict_suggest";
 import { prewarmDictionaryExamples } from "./dict_examples";
+import { setRunNote } from "./run_notes";
 
 /** Answer bodies one bootstrap drive loads per discovery pass - about what
  * a drive codes at concurrency 16 inside its budget. */
 const DISCOVERY_BODIES_PER_DRIVE = 2000;
+
+/** Drives in which one answer may fail a discovery pass before it is left
+ * behind, and how long the count is kept. */
+const DISCOVERY_MAX_FAILS = 3;
+const DISCOVERY_FAIL_MEMORY_MS = 24 * 3600_000;
+const discoveryFailKey = (pass: "codes" | "brands", responseId: string) => `disc_fail:${pass}:${responseId}`;
 
 /**
  * The init bootstrap: everything a FIRST run owes between its last collected
@@ -65,9 +72,28 @@ export async function bootstrapRunChunk(
   // Stages 1+2: per-answer discovery, persisted as each answer lands. A few
   // answers can fail both attempts and stay null - within a 2% tolerance
   // they are left behind rather than retried (and re-billed) forever.
+  // An answer that fails both attempts in DISCOVERY_MAX_FAILS drives is
+  // left behind as well (counted per answer and pass, for a day): before
+  // this, more than 2% of answers that always fail were re-bought on every
+  // drive, forever.
   const tolerance = Math.ceil(responses.length * 0.02);
-  const needCodes = responses.filter((r) => r.discovery_codes === null);
-  const needBrands = responses.filter((r) => r.discovery_brands === null);
+  const missingCodes = responses.filter((r) => r.discovery_codes === null);
+  const missingBrands = responses.filter((r) => r.discovery_brands === null);
+  const fails = await store.cacheGetMany(
+    [
+      ...missingCodes.map((r) => discoveryFailKey("codes", r.id)),
+      ...missingBrands.map((r) => discoveryFailKey("brands", r.id)),
+    ],
+    DISCOVERY_FAIL_MEMORY_MS
+  );
+  const failCount = (pass: "codes" | "brands", id: string) => Number(fails.get(discoveryFailKey(pass, id)) ?? 0);
+  const countFailure = (pass: "codes" | "brands") => async (id: string) => {
+    const key = discoveryFailKey(pass, id);
+    const n = Number((await store.cacheGet(key, DISCOVERY_FAIL_MEMORY_MS)) ?? 0) + 1;
+    await store.cacheSet(key, String(n));
+  };
+  const needCodes = missingCodes.filter((r) => failCount("codes", r.id) < DISCOVERY_MAX_FAILS);
+  const needBrands = missingBrands.filter((r) => failCount("brands", r.id) < DISCOVERY_MAX_FAILS);
   if (needCodes.length > tolerance || needBrands.length > tolerance) {
     if (needCodes.length > tolerance) {
       await runOpenDiscovery(await answersFor(needCodes), {
@@ -75,6 +101,7 @@ export async function bootstrapRunChunk(
         deadlineMs: deadline,
         onResult: (row) =>
           store.writeResponseDiscovery(row.responseId, { codes: row.reasons_open }),
+        onFailure: countFailure("codes"),
       });
     }
     if (needBrands.length > tolerance && Date.now() < deadline) {
@@ -85,6 +112,7 @@ export async function bootstrapRunChunk(
           deadlineMs: deadline,
           onResult: (row) =>
             store.writeResponseDiscovery(row.responseId, { brands: row.brands }),
+          onFailure: countFailure("brands"),
         })
       );
     }
@@ -92,6 +120,20 @@ export async function bootstrapRunChunk(
     // its own - its single Opus call needs the whole function budget, not a
     // chunk's leftovers.
     return "continue";
+  }
+  // Left behind by the failure cap, not by the 2% tolerance: when that is
+  // most of the run (a discovery outage, not a few hard answers), a
+  // codebook built from the rest would not describe the market. The run
+  // stops here, still "running", with the reason in its note; the counts
+  // expire after a day, so a later drive tries those answers again.
+  if (missingCodes.length * 2 > responses.length || missingBrands.length * 2 > responses.length) {
+    await setRunNote(
+      runId,
+      "running",
+      `discovery stopped: ${missingCodes.length} answers without open codes and ${missingBrands.length} without brands after ${DISCOVERY_MAX_FAILS} failed attempts each - check the discovery model`
+    );
+    console.error(`bootstrap ${runId}: discovery failed on most answers - stopped before consolidation`);
+    return "gated";
   }
   const fresh = responses;
 
@@ -108,7 +150,14 @@ export async function bootstrapRunChunk(
         })),
       { category: project.category }
     );
-    await store.setTaxonomyProposal(project.id, JSON.stringify(proposal));
+    // The call runs for minutes: write the proposal only if nothing moved
+    // the codebook meanwhile (another drive's proposal, a confirmation).
+    const now = await store.getProject(project.id);
+    if ((now?.taxonomy_status ?? "pending") === "pending") {
+      await store.setTaxonomyProposal(project.id, JSON.stringify(proposal));
+    } else {
+      console.log(`bootstrap ${runId}: codebook moved to ${now?.taxonomy_status} during consolidation - proposal not written`);
+    }
   }
 
   // Stage 4a: brand observations + the dictionary queue - the shared
@@ -199,10 +248,6 @@ export async function bootstrapRunChunk(
     console.error("bootstrap dictionary warm failed:", err);
   }
 
-  await store.updateRunStatus(
-    runId,
-    "collected",
-    "codebook proposed - awaiting confirmation"
-  );
+  await setRunNote(runId, "collected", "codebook proposed - awaiting confirmation");
   return "gated";
 }

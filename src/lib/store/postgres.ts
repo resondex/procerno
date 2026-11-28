@@ -1341,10 +1341,21 @@ export const pgStore: Store = {
 
   async updateRunStatus(id, status, error) {
     const sql = await db();
-    if (status === "running") {
-      await sql`UPDATE runs SET status = ${status}, started_at = now() WHERE id = ${id}`;
-    } else if (status === "complete" || status === "failed") {
+    if (status === "complete" || status === "failed") {
       await sql`UPDATE runs SET status = ${status}, error = ${error ?? null}, completed_at = now() WHERE id = ${id}`;
+      return;
+    }
+    // Non-terminal: a passed note is stored (the preflight verdict, a hold or
+    // gate reason); no note keeps the existing one. started_at is set by the
+    // first "running" write only.
+    if (status === "running") {
+      if (error !== undefined) {
+        await sql`UPDATE runs SET status = ${status}, error = ${error}, started_at = COALESCE(started_at, now()) WHERE id = ${id}`;
+      } else {
+        await sql`UPDATE runs SET status = ${status}, started_at = COALESCE(started_at, now()) WHERE id = ${id}`;
+      }
+    } else if (error !== undefined) {
+      await sql`UPDATE runs SET status = ${status}, error = ${error} WHERE id = ${id}`;
     } else {
       await sql`UPDATE runs SET status = ${status} WHERE id = ${id}`;
     }

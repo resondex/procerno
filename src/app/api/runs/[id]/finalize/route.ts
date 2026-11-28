@@ -2,7 +2,7 @@ import { NextResponse } from "next/server";
 import { waitUntil } from "@vercel/functions";
 import { store } from "@/lib/store";
 import { getAuth, isShareContext, requireProject } from "@/lib/auth";
-import { finalizeRun } from "@/lib/engine/runner";
+import { finalizeRefusal, finalizeRun, plannedAnswersLanded } from "@/lib/engine/runner";
 
 export const maxDuration = 300;
 
@@ -46,6 +46,20 @@ export async function POST(
 
   if (run.status === "complete" || run.status === "failed") {
     return NextResponse.json({ run });
+  }
+  // Refusals spend nothing and change no status (finalizeRun checks the
+  // first two again itself, for callers that reach it directly).
+  const project = await store.getProject(run.project_id);
+  if (!project) return NextResponse.json({ error: "not found" }, { status: 404 });
+  const refusal = finalizeRefusal(project);
+  if (refusal) {
+    return NextResponse.json({ error: `This run cannot be finalized now: ${refusal}.` }, { status: 409 });
+  }
+  if (!(await plannedAnswersLanded(run))) {
+    return NextResponse.json(
+      { error: "This run cannot be finalized yet: some of its planned answers have not been collected." },
+      { status: 409 }
+    );
   }
 
   if (process.env.VERCEL) {

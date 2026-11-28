@@ -20,7 +20,8 @@ import { bootstrapRunChunk } from "./bootstrap";
 import { loadRunPrompts } from "./surfaces";
 import { coderSource } from "./coder";
 import { codeWaveChunk, coderBlockKey } from "./coding_wave";
-import type { Project, ResponseMetaRow } from "../types";
+import { preflightDead, setRunNote } from "./run_notes";
+import type { Project, ResponseMetaRow, Run } from "../types";
 
 // Sized when a run sampled one engine from one vendor. A six-engine panel
 // spreads across four vendors, so 4 global slots left each vendor running
@@ -137,13 +138,11 @@ export async function driveRunChunk(
     } else {
       await store.updateRunStatus(runId, "running");
     }
-  } else if (run.error?.startsWith("engine(s) failed preflight")) {
-    // Later chunks honor the first chunk's verdict instead of re-probing.
-    const dead = run.error
-      .slice(run.error.indexOf(":") + 1)
-      .split(",")
-      .map((x) => x.trim());
-    engines = engines.filter((m) => !dead.includes(m));
+  } else {
+    // Later chunks honor the first chunk's verdict instead of re-probing
+    // (kept as the note's first segment by run_notes.ts).
+    const dead = preflightDead(run.error);
+    if (dead.length > 0) engines = engines.filter((m) => !dead.includes(m));
   }
   if (engines.length === 0) {
     await store.updateRunStatus(
@@ -192,6 +191,17 @@ export async function driveRunChunk(
     // observations are ready for their gates.
     if ((project.taxonomy_status ?? "pending") !== "ratified") {
       return bootstrapRunChunk(runId, project, Date.now() + budgetMs);
+    }
+    // Coding waits on BOTH gates: the codebook AND the brand dictionary
+    // (dictionary/confirm). Between the two the run sits at "collected"
+    // and nothing is coded. Nothing in the app sets dictionary_status back
+    // to pending once confirmed, so a scheduled run on a confirmed tracker
+    // never waits here.
+    if (project.dictionary_status !== "confirmed") {
+      if (run.status !== "collected") {
+        await setRunNote(runId, "collected", "codebook confirmed - brands awaiting confirmation");
+      }
+      return "gated";
     }
     return codeCollectedChunk(runId, run.status, project, Date.now() + budgetMs, {
       expected: total,
@@ -427,6 +437,9 @@ const TRUNCATED_FINISH = new Set(["max_tokens", "length", "max_output_tokens"]);
  * that still maxed out, so it is kept as-is rather than retried forever. */
 const TRUNCATION_RETRY_CAP = 16_384;
 const RETRY_SKIP_OUTPUT = 12_000;
+/** A truncation retry is remembered per answer (any outcome) this long. */
+const RETRY_MEMORY_MS = 10 * 365 * 24 * 3600_000;
+const truncationRetryKey = (responseId: string) => `trunc_retry:${responseId}`;
 /** Answer bodies fetched per round trip while coding - a few waves of
  * CONCURRENCY workers, so a chunk that hits its deadline has read little it
  * didn't code. */
@@ -469,21 +482,37 @@ export async function codeCollectedChunk(
   // collection AND the init bootstrap (discovery -> codebook gate) run by
   // default; only coding is held (Tyler, after the Sephora gate gap).
   if (process.env.RUN_COLLECT_ONLY && uncoded.length > 0) {
-    await store.updateRunStatus(
-      runId,
-      "collected",
-      "collect-only hold (RUN_COLLECT_ONLY): coding deferred"
-    );
+    await setRunNote(runId, "collected", "collect-only hold (RUN_COLLECT_ONLY): coding deferred");
+    return "coding_blocked";
+  }
+  // The hold also holds a run that is already fully coded (a hand-run
+  // driver coded it): finalize would spend on its steps and mark the run
+  // complete, so the drive stops here instead of returning "finalize".
+  if (process.env.RUN_COLLECT_ONLY) {
+    if (status !== "collected") {
+      await setRunNote(runId, "collected", "collect-only hold (RUN_COLLECT_ONLY): finalize deferred");
+    }
     return "coding_blocked";
   }
 
   // Recollect truncated answers at a higher cap BEFORE any coding spend:
   // coding a cut-off answer measures our cap, not the assistant.
-  const retryable = uncoded.filter(
+  // Only engines that honour the higher cap are retried (completeWithEngine
+  // raises max_tokens for the Anthropic SDK only; any other vendor would
+  // re-buy the same cut-off answer), and each row is retried at most once:
+  // the attempt is remembered per response id, so a retry that fails or
+  // still truncates is not re-bought on every chunk.
+  const truncatedRows = uncoded.filter(
     (r) =>
       TRUNCATED_FINISH.has(r.finish_reason ?? "") &&
-      (r.output_tokens ?? 0) < RETRY_SKIP_OUTPUT
+      (r.output_tokens ?? 0) < RETRY_SKIP_OUTPUT &&
+      getEngine(r.model)?.sdk === "anthropic"
   );
+  const triedBefore = truncatedRows.length > 0
+    ? await store.cacheGetMany(truncatedRows.map((r) => truncationRetryKey(r.id)), RETRY_MEMORY_MS)
+    : new Map<string, string>();
+  const retryable = truncatedRows.filter((r) => !triedBefore.has(truncationRetryKey(r.id)));
+  const attempted = new Set<string>();
   let recollected = 0;
   if (retryable.length > 0) {
     await loadBodies(retryable.map((r) => r.id));
@@ -494,6 +523,7 @@ export async function codeCollectedChunk(
       if (Date.now() >= deadline) break;
       const text = promptText.get(r.prompt_id);
       if (!text) continue;
+      attempted.add(r.id);
       try {
         const fresh = await withCostContext({ purpose: "run:truncation_retry" }, () =>
           // A 16K generation can outrun the client's default deadline, so
@@ -522,14 +552,15 @@ export async function codeCollectedChunk(
         }
       } catch (err) {
         console.error(`truncation retry failed for response ${r.id}:`, err);
+      } finally {
+        await store
+          .cacheSet(truncationRetryKey(r.id), new Date().toISOString())
+          .catch((err) => console.error(`truncation retry memory failed for ${r.id}:`, err));
       }
     }
-    // Budget died mid-recollect: resume it next chunk before coding starts.
-    const stillPending = retryable.some(
-      (r) =>
-        TRUNCATED_FINISH.has(r.finish_reason ?? "") &&
-        (r.output_tokens ?? 0) < RETRY_SKIP_OUTPUT
-    );
+    // Budget died mid-recollect: resume the rows not yet tried next chunk
+    // before coding starts.
+    const stillPending = retryable.some((r) => !attempted.has(r.id) && promptText.has(r.prompt_id));
     if (stillPending && Date.now() >= deadline) return "continue";
   }
 
@@ -547,11 +578,7 @@ export async function codeCollectedChunk(
     if (truncated > 0 || recollected > 0) {
       parts.push(`${truncated} truncated, ${recollected} recollected at a higher cap`);
     }
-    await store.updateRunStatus(
-      runId,
-      "collected",
-      parts.length > 0 ? parts.join("; ") : undefined
-    );
+    await setRunNote(runId, "collected", parts.length > 0 ? parts.join("; ") : undefined);
   }
   if (uncoded.length === 0) return "finalize";
 
@@ -575,9 +602,9 @@ export async function codeCollectedChunk(
   // The deprecated extractCodingConsensus path is no longer called here.
   const wave = await codeWaveChunk({ runId, project, source, adapter, uncoded, bodyOf, deadline });
   if (wave.outcome === "blocked") {
-    await store.updateRunStatus(runId, "collected", wave.message);
-    // updateRunStatus drops notes on non-terminal statuses, so the reason is
-    // also kept where it can be read back (coderBlockKey) - besides the log.
+    await setRunNote(runId, "collected", wave.message);
+    // The reason is also kept where the coding checks read it back
+    // (coderBlockKey) - besides the note and the log.
     await store.cacheSet(coderBlockKey(runId), JSON.stringify({ message: wave.message, at: new Date().toISOString() }));
     console.error(`procerno run ${runId} coding halted: ${wave.message}`);
     return "coding_blocked";
@@ -590,12 +617,69 @@ export async function codeCollectedChunk(
  * here (new-name dictionary triggers, junk filter, pre-warmed suggestions,
  * prompt health) have finished. Future codebook triggers (drift detection on
  * a ratified taxonomy) belong in this function, before the status flip. */
+/** Why a run may not be finalized now (null = it may). The coding hold
+ * holds finalize too: finalizing spends (judge, site check, wording review,
+ * written briefs, dictionary steps) and marks the run complete. */
+export function finalizeRefusal(project: Pick<Project, "archived_at">): string | null {
+  if (process.env.RUN_COLLECT_ONLY) return "finalize is held while the coding hold (RUN_COLLECT_ONLY) is set";
+  if (project.archived_at) return "the tracker is archived";
+  return null;
+}
+
+/** Whether every planned answer of the run is stored: each prompt the run
+ * asks x repeat x engine (engines with a key, minus the preflight's dead
+ * ones - the same panel driveRunChunk collects), and no vendor batch open. */
+export async function plannedAnswersLanded(run: Run): Promise<boolean> {
+  if (run.pipeline === "batch" && (await hasOpenBatches(run.id))) return false;
+  const dead = preflightDead(run.error);
+  const engines = (run.models.length > 0 ? run.models : [run.model]).filter(
+    (m) => engineAvailable(m) && !dead.includes(m)
+  );
+  if (engines.length === 0) return false;
+  const prompts = await loadRunPrompts(run);
+  const done = new Set(
+    (await store.listResponseMeta(run.id)).map((r) => `${r.prompt_id}:${r.repeat_idx}:${r.model}`)
+  );
+  for (const p of prompts) {
+    for (let r = 0; r < run.repeats; r++) {
+      for (const m of engines) if (!done.has(`${p.id}:${r}:${m}`)) return false;
+    }
+  }
+  return true;
+}
+
 export async function finalizeRun(runId: string): Promise<void> {
-  const finalizeStart = Date.now();
   const run = await store.getRun(runId);
   if (!run || run.status === "complete" || run.status === "failed") return;
   const project = await store.getProject(run.project_id);
   if (!project) return;
+  const refusal = finalizeRefusal(project);
+  if (refusal) {
+    console.log(`procerno run ${runId}: finalize refused - ${refusal}`);
+    return;
+  }
+  // One finalize per run at a time: two overlapping ones would both spend
+  // on every step below.
+  const leaseKey = `run_finalize:${runId}`;
+  const token = await claimRunLease(leaseKey).catch(() => null);
+  if (!token) {
+    console.log(`procerno run ${runId}: finalize already in progress`);
+    return;
+  }
+  const stopBeat = leaseHeartbeat(leaseKey, token);
+  try {
+    // Re-read under the lease: another finalize may have just completed it.
+    const current = await store.getRun(runId);
+    if (!current || current.status === "complete" || current.status === "failed") return;
+    await finalizeHeld(runId, current, project);
+  } finally {
+    stopBeat();
+    await releaseRunLease(leaseKey, token);
+  }
+}
+
+async function finalizeHeld(runId: string, run: Run, project: Project): Promise<void> {
+  const finalizeStart = Date.now();
   tagCosts({ projectId: project.id, runId, purpose: "run:finalize" });
   // Context-judge verdicts for the names the dictionary cannot place, over
   // the same inputs the views read, so the first dashboard open is a cache
@@ -719,7 +803,7 @@ export function runInBackground(runId: string): Promise<void> {
     if (outcome === "finalize") await finalizeRun(runId);
   })().catch(async (err) => {
     console.error(`procerno run ${runId} crashed:`, err);
-    await store.updateRunStatus(runId, "failed", String(err));
+    await failRunIfEmpty(runId, err);
   });
 }
 
@@ -750,6 +834,34 @@ export async function releaseRunLease(key: string, token: string): Promise<void>
   await store.cacheClaim(key, token, LEASE_RELEASED, RUN_LEASE_MS).catch(() => false);
 }
 
+/** Keep a held lease fresh while its holder works past RUN_LEASE_MS - the
+ * init bootstrap's consolidation call runs 400-700s inside the continue
+ * route's 800s, and without this a second drive could claim the expired
+ * lease and start a second consolidation. The CAS on the holder's own
+ * token rewrites only its own row (refreshing its timestamp); a holder that
+ * dies stops beating and the lease expires as before. Returns the stop. */
+export function leaseHeartbeat(key: string, token: string, everyMs = 60_000): () => void {
+  const timer = setInterval(() => {
+    void store.cacheClaim(key, token, token, RUN_LEASE_MS).catch((err) => {
+      console.error(`lease heartbeat failed for ${key}:`, err);
+    });
+  }, everyMs);
+  return () => clearInterval(timer);
+}
+
+/** A run whose drive threw keeps its status when it already has stored
+ * answers (the stalled sweep or the next trigger resumes it); only a run
+ * with nothing collected is marked failed - "failed" is terminal and would
+ * strand every answer it holds. */
+async function failRunIfEmpty(runId: string, err: unknown): Promise<void> {
+  const latest = await store.latestResponseAt(runId).catch(() => "unknown");
+  if (latest) {
+    console.error(`procerno run ${runId}: drive threw with answers stored - status left for the next drive:`, err);
+    return;
+  }
+  await store.updateRunStatus(runId, "failed", String(err));
+}
+
 /** Hand a run's next drive to a FRESH invocation (the continue route),
  * for callers that have already spent part of their own time budget - a
  * batch poll ingesting thousands of answers, or a cron looping over runs.
@@ -770,7 +882,7 @@ export async function continueRun(runId: string, origin: string): Promise<void> 
  * or a viewed dashboard (Jira's redone census finished its chunk at
  * 18:14Z on 2026-10-12 and never consolidated - no hop was logged). Three
  * attempts with backoff; a hop that still fails is logged loudly. */
-async function hop(url: string, runId: string): Promise<void> {
+export async function hop(url: string, runId: string): Promise<void> {
   const headers = process.env.CRON_SECRET ? { authorization: `Bearer ${process.env.CRON_SECRET}` } : undefined;
   for (let attempt = 1; attempt <= 3; attempt++) {
     try {
@@ -793,9 +905,13 @@ export async function driveAndChain(
   const token = await claimRunLease(leaseKey).catch(() => null);
   if (!token) return; // another driver holds the run; it chains on itself
   let released = false;
+  // The lease is kept fresh for the whole chunk: a chunk is normally inside
+  // RUN_LEASE_MS, but the init bootstrap's consolidation call is not.
+  const stopBeat = leaseHeartbeat(leaseKey, token);
   const release = async () => {
     if (released) return;
     released = true;
+    stopBeat();
     await releaseRunLease(leaseKey, token);
   };
   try {
@@ -804,7 +920,9 @@ export async function driveAndChain(
     await release();
     if (outcome === "finalize") {
       // Fresh invocation, fresh budget. If the hop cannot be made at all,
-      // finalize inline rather than leaving the run stuck in "running".
+      // finalize inline rather than leaving the run stuck in "running". A
+      // 409 is the route refusing (coding hold, archived, answers still
+      // missing) - finalizing inline then would bypass the refusal.
       try {
         const res = await fetch(`${origin}/api/runs/${runId}/finalize`, {
           method: "POST",
@@ -812,7 +930,7 @@ export async function driveAndChain(
             ? { authorization: `Bearer ${process.env.CRON_SECRET}` }
             : undefined,
         });
-        if (!res.ok) await finalizeRun(runId);
+        if (!res.ok && res.status !== 409) await finalizeRun(runId);
       } catch {
         await finalizeRun(runId);
       }
@@ -831,7 +949,7 @@ export async function driveAndChain(
     }
   } catch (err) {
     console.error(`procerno run ${runId} crashed:`, err);
-    await store.updateRunStatus(runId, "failed", String(err));
+    await failRunIfEmpty(runId, err);
   } finally {
     await release();
   }

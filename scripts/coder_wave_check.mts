@@ -31,7 +31,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-const REPO = "/Users/tylersolloway/Documents/GitHub/procerno";
+// The checkout this script lives in (a worktree checks its own code).
+const REPO = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
 const TMP = fs.mkdtempSync(path.join(os.tmpdir(), "procerno-coder-wave-"));
 delete process.env.DATABASE_URL;
 for (const k of Object.keys(process.env)) if (/_API_KEY$/.test(k)) delete process.env[k];
@@ -52,7 +53,7 @@ const violations: string[] = [];
 const MOCK = "http://127.0.0.1:9/v1";
 let mgmtDeployments: unknown = { deployments: [] };
 let adapterFails = new Set<string>();
-let mockMode: "normal" | "waking" | "garbage" = "normal";
+let mockMode: "normal" | "waking" | "garbage" | "fail500" = "normal";
 const realFetch = globalThis.fetch;
 void realFetch;
 globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
@@ -79,6 +80,7 @@ function mockCoder(b: { model: string; messages: { role: string; content: string
   if (mockMode === "waking") return new Response("deployment scaling up", { status: 503 });
   if (b.max_tokens === 5) return ok("ok"); // probe
   if (mockMode === "garbage") return ok("not json at all");
+  if (mockMode === "fail500") return new Response("upstream error", { status: 500 });
   if (isAdapter) {
     if ([...adapterFails].some((m) => user.includes(m))) return new Response("upstream error", { status: 500 });
     return ok(JSON.stringify({ outcome: "pick", reasons: ["price", "battery life"], uncoded_reason: "adapter-only attribute" }));
@@ -116,7 +118,7 @@ const check = (name: string, cond: boolean, detail = "") => {
   if (!cond) failures++;
 };
 const inferenceCalls = () => calls.filter((c) => c.url === `${MOCK}/chat/completions` && (c.body as { max_tokens?: number })?.max_tokens !== 5);
-/** The recorded block reason (runs.error is not written on "collected"). */
+/** The recorded block reason (coderBlockKey; also the run note since 2026-11-28). */
 const blockMsg = async (runId: string) => {
   const raw = await store.cacheGet(coderBlockKey(runId), 1e12);
   return raw ? (JSON.parse(raw) as { message: string }).message : "";
@@ -127,10 +129,12 @@ const PROPOSAL = JSON.stringify({ codes: [
   { code: "battery life", why: "How long a charge lasts between plug-ins." },
   { code: "price", why: "What the buyer pays up front and over time." },
 ] });
-async function tracker(name: string, opts: { inputs?: boolean; adapter?: string | null } = {}) {
+async function tracker(name: string, opts: { inputs?: boolean; adapter?: string | null; confirm?: boolean } = {}) {
   const p = await store.createProject({ name, brand: "Acme", competitors: ["Beta Corp"], category: "widgets", audience: null, userId: null, reasonTaxonomy: [], engineSet: ["gpt-6-luna"] });
   await store.setTaxonomyProposal(p.id, PROPOSAL);
   await store.ratifyTaxonomy(p.id, ["battery life", "price"], JSON.stringify({ decisions: [], merges: {}, phrase_moves: {} }));
+  // Coding waits on both gates (2026-11-28).
+  if (opts.confirm !== false) await store.confirmDictionary(p.id);
   const intents = await store.insertIntents(p.id, [
     { stage: "discovery", layer: "consideration", situation: null, angle: "generic", text: "seed" },
     { stage: "discovery", layer: "consideration", situation: null, angle: "generic", text: "seed split" },
@@ -347,6 +351,35 @@ let eTracker: Awaited<ReturnType<typeof tracker>>;
   check("I contract outage: blocked as an outage", out === "coding_blocked" && /break the trained contract/.test(await blockMsg(t.run.id)), `${out} ${await blockMsg(t.run.id)}`);
   check("I contract outage: no row recorded terminal (retried once fixed)", recorded.size === 0, `${recorded.size}`);
   mockMode = "normal";
+}
+// ---------------------------------------------------------------- J: zero progress
+{
+  const t = await tracker("J");
+  forgetCoderReadiness();
+  mockMode = "fail500";
+  const out = await driveRunChunk(t.run.id, 60_000);
+  const run = await store.getRun(t.run.id);
+  check("J zero progress: blocked, not continue", out === "coding_blocked" && /no progress/.test(await blockMsg(t.run.id)), `${out} ${await blockMsg(t.run.id)}`);
+  check("J zero progress: the reason is stored as the run note", run?.status === "collected" && /no progress/.test(run?.error ?? ""), `${run?.error}`);
+  mockMode = "normal";
+}
+// ---------------------------------------------------------------- K: brands gate
+{
+  const t = await tracker("K", { confirm: false });
+  const n0 = calls.length;
+  const out = await driveRunChunk(t.run.id, 60_000);
+  check("K brands not confirmed: gated with zero calls", out === "gated" && calls.length === n0, `${out} ${calls.length - n0}`);
+}
+// ---------------------------------------------------------------- L: hold on a fully coded run
+{
+  process.env.RUN_COLLECT_ONLY = "1";
+  const n0 = calls.length;
+  const out = await driveRunChunk(eTracker!.run.id, 60_000);
+  check("L hold, fully coded run: coding_blocked (never finalize), zero calls", out === "coding_blocked" && calls.length === n0, `${out}`);
+  await finalizeRun(eTracker!.run.id);
+  const run = await store.getRun(eTracker!.run.id);
+  check("L hold: finalizeRun refuses, run stays collected", run?.status === "collected", `${run?.status}`);
+  delete process.env.RUN_COLLECT_ONLY;
 }
 // ---------------------------------------------------------------- finalize queue
 {

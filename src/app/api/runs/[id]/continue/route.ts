@@ -2,7 +2,7 @@ import { NextResponse } from "next/server";
 import { waitUntil } from "@vercel/functions";
 import { store } from "@/lib/store";
 import { getAuth, isShareContext, requireProject } from "@/lib/auth";
-import { claimRunLease, driveAndChain, releaseRunLease, runInBackground } from "@/lib/engine/runner";
+import { claimRunLease, driveAndChain, hop, releaseRunLease, runInBackground } from "@/lib/engine/runner";
 import { hasOpenBatches, pollRunBatches } from "@/lib/engine/batch";
 
 /** How long a waiting batch run sleeps between checks on its vendor
@@ -70,10 +70,9 @@ export async function POST(
       } finally {
         await releaseRunLease(leaseKey, token);
       }
-      await fetch(`${origin}/api/runs/${id}/continue`, {
-        method: "POST",
-        headers: { authorization: `Bearer ${secret}` },
-      });
+      // The same retried hop the chunk chain uses: a single lost fetch here
+      // used to strand the run until the stalled sweep.
+      await hop(`${origin}/api/runs/${id}/continue`, id);
     })().catch((err) => console.error(`wait hop failed for run ${id}:`, err));
     if (process.env.VERCEL) waitUntil(work);
     return NextResponse.json({ waiting: true }, { status: 202 });

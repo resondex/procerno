@@ -154,7 +154,7 @@ export async function codeWaveChunk(opts: {
 
   // Workers.
   let cursor = 0;
-  let coded = 0, degraded = 0, transport = 0, consecutiveTransport = 0, attempts = 0;
+  let coded = 0, degraded = 0, transport = 0, consecutiveTransport = 0, attempts = 0, otherErrors = 0;
   let lastEnd = Date.now();
   const contractFails: { id: string; why: string; raw: string }[] = [];
   const modes: Record<string, number> = {};
@@ -197,6 +197,7 @@ export async function codeWaveChunk(opts: {
         }
       } catch (err) {
         if (!(err instanceof CoderTransportError)) {
+          otherErrors++;
           console.error(`coding of response ${r.id} failed:`, err);
           continue;
         }
@@ -230,6 +231,17 @@ export async function codeWaveChunk(opts: {
   for (const f of contractFails) {
     await store.cacheSet(coderFailKey(source, f.id), JSON.stringify({ why: f.why, raw: f.raw.slice(0, 4000), at: new Date().toISOString() }));
     console.error(`coding wave ${runId}: response ${f.id} failed the contract (${f.why}) - recorded, not retried`);
+  }
+  // Zero progress: the chunk tried answers and nothing new was coded or
+  // recorded terminal (every try a transport or other error short of the
+  // outage rules). Returning "continue" here re-sent the same rows chunk
+  // after chunk and kept the GPU awake; blocking parks the run at
+  // "collected" with the reason, and the next drive resumes it.
+  const tried = attempts + transport + otherErrors;
+  if (tried > 0 && coded === 0 && contractFails.length === 0) {
+    return blocked(
+      `no progress - ${tried} answer(s) tried this chunk, none coded (transport failures ${transport}, other errors ${otherErrors})`
+    );
   }
   if (degraded) console.error(`coding wave ${runId}: ${degraded} row(s) kept the base coder's reasons (reasons adapter pass failed; e.g. ${firstDegraded})`);
   const done = coded + contractFails.length;

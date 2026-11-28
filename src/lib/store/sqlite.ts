@@ -1550,16 +1550,22 @@ export const sqliteStore: Store = {
 
   async updateRunStatus(id, status, error) {
     const db = getDb();
-    if (status === "running") {
-      db.prepare(
-        "UPDATE runs SET status = ?, started_at = datetime('now') WHERE id = ?"
-      ).run(status, id);
-    } else if (status === "complete" || status === "failed") {
+    if (status === "complete" || status === "failed") {
       db.prepare(
         "UPDATE runs SET status = ?, error = ?, completed_at = datetime('now') WHERE id = ?"
       ).run(status, error ?? null, id);
+      return;
+    }
+    // Non-terminal: a passed note is stored (the preflight verdict, a hold or
+    // gate reason); no note keeps the existing one. started_at is set by the
+    // first "running" write only.
+    const started = status === "running"
+      ? ", started_at = COALESCE(started_at, datetime('now'))"
+      : "";
+    if (error !== undefined) {
+      db.prepare(`UPDATE runs SET status = ?, error = ?${started} WHERE id = ?`).run(status, error, id);
     } else {
-      db.prepare("UPDATE runs SET status = ? WHERE id = ?").run(status, id);
+      db.prepare(`UPDATE runs SET status = ?${started} WHERE id = ?`).run(status, id);
     }
   },
 

@@ -152,6 +152,9 @@ export async function runOpenDiscovery(
     /** Called as each answer codes - the bootstrap's persistence hook, so a
      * killed chunk resumes instead of re-spending. */
     onResult?: (row: DiscoveryCode) => Promise<void>;
+    /** Called when an answer fails both attempts (the bootstrap counts
+     * failures per answer to stop re-buying one that always fails). */
+    onFailure?: (responseId: string) => Promise<void>;
     /** Workers stop pulling new answers past this time (epoch ms). */
     deadlineMs?: number;
   } = {}
@@ -194,6 +197,7 @@ export async function runOpenDiscovery(
         out.push(row);
       } catch {
         failed++;
+        await opts.onFailure?.(a.id).catch(() => {});
       }
       if ((out.length + failed) % 250 === 0)
         opts.onProgress?.(out.length, failed, pool.length);
@@ -332,6 +336,8 @@ export async function runBrandDiscovery(
     seed?: number;
     onProgress?: (done: number, failed: number, total: number) => void;
     onResult?: (row: BrandMentions) => Promise<void>;
+    /** Called when an answer fails both attempts. */
+    onFailure?: (responseId: string) => Promise<void>;
     deadlineMs?: number;
     /** Ask for a framing per name (rows carry `framings`). Off by default:
      * the prompt, request and parsed names are then exactly the names-only
@@ -374,6 +380,7 @@ export async function runBrandDiscovery(
         out.push(row);
       } catch {
         failed++;
+        await opts.onFailure?.(a.id).catch(() => {});
       }
       if ((out.length + failed) % 250 === 0)
         opts.onProgress?.(out.length, failed, pool.length);

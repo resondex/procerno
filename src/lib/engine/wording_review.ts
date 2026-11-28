@@ -2,10 +2,11 @@ import { store } from "../store";
 import { withCostContext } from "../cost_log";
 import { completeWithEngine, engineAvailable } from "./providers";
 import { coderSource } from "./coder";
-import { codeWaveChunk } from "./coding_wave";
+import { codeWaveChunk, coderFailKey } from "./coding_wave";
 import { purgeRunRevision } from "./run_revision";
 import { dashboardRun } from "./prompt_health";
 import { foldWording, repeatsWording, suggestReplacement } from "./wording_fix";
+import { preflightDead } from "./run_notes";
 import type { Project, Prompt, PromptFlagRow, Run } from "../types";
 
 /**
@@ -79,10 +80,8 @@ export async function firstWaveReview(project: Project): Promise<{ run: Run; fla
  * with no key and engines the run's preflight dropped. */
 function panelOf(run: Run): string[] {
   let engines = (run.models.length > 0 ? run.models : [run.model]).filter((m) => engineAvailable(m));
-  if (run.error?.startsWith("engine(s) failed preflight")) {
-    const dead = run.error.slice(run.error.indexOf(":") + 1).split(",").map((x) => x.trim());
-    engines = engines.filter((m) => !dead.includes(m));
-  }
+  const dead = preflightDead(run.error);
+  if (dead.length > 0) engines = engines.filter((m) => !dead.includes(m));
   return engines;
 }
 
@@ -304,6 +303,24 @@ export async function actOnFlag(
   if (c.stored === 0) return { ok: false, error: "no answers could be collected for the new wording - try again", code: 502 };
   const coding = await codeStaged(project, run, staged, deadline);
   if (coding.blocked) console.error(`wording review: coding of ${staged.id} blocked: ${coding.blocked}`);
+  // Swap only a fully measured replacement: a swap retires the old wording
+  // and hides its answers, so a partly collected or partly coded new one
+  // would leave the cell short. The staged answers stay; a retry resumes.
+  if (c.stored < c.expected) {
+    return { ok: false, error: `only ${c.stored} of ${c.expected} answers to the new wording could be collected - try again in a minute`, code: 503 };
+  }
+  if (!coding.held && coding.uncoded > 0) {
+    // A reply recorded as a terminal contract failure is never re-sent (the
+    // wave treats it as done), so it does not hold the swap back.
+    const { source } = await waveSource(project.id);
+    const coded = new Set(await store.listAnswerCodeIds(run.id, source));
+    const open = (await store.listResponseMetaForPrompts(run.id, [staged.id])).filter((r) => !coded.has(r.id));
+    const terminal = await store.cacheGetMany(open.map((r) => coderFailKey(source, r.id)), 10 * 365 * 24 * 3600_000);
+    const waiting = open.filter((r) => !terminal.has(coderFailKey(source, r.id))).length;
+    if (waiting > 0) {
+      return { ok: false, error: `${waiting} answer(s) to the new wording are not coded yet - try again in a minute`, code: 503 };
+    }
+  }
   await store.acceptStagedPrompt({ stagedId: staged.id, oldId: old.id, flagId: flag.id, resolvedText: staged.text });
   await purgeRunRevision(run.id);
   return { ok: true, status: "replaced", held: coding.held, uncoded: coding.uncoded };
