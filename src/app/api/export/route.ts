@@ -1,6 +1,25 @@
 import { NextResponse } from "next/server";
 import ExcelJS from "exceljs";
+import { z } from "zod";
 import { requireAuth } from "@/lib/auth";
+
+// Caps sit far above what the dashboard's own buttons send (its largest
+// tables run to a few hundred rows of a few dozen short columns); they only
+// stop a body that would make the server build an enormous file.
+const MAX_ROWS = 50_000;
+const MAX_COLS = 500;
+const MAX_CELL = 100_000;
+const MAX_CELLS = 2_000_000;
+const Cell = z.union([z.string().max(MAX_CELL), z.number(), z.boolean(), z.null()]);
+const ExportBody = z
+  .object({
+    sheet: z.string().max(500).optional(),
+    header: z.array(z.union([z.string().max(MAX_CELL), z.number()])).max(MAX_COLS).optional(),
+    rows: z.array(z.array(Cell).max(MAX_COLS)).max(MAX_ROWS).optional(),
+  })
+  .refine((b) => (b.rows ?? []).reduce((n, r) => n + r.length, 0) <= MAX_CELLS, {
+    message: "too many cells",
+  });
 
 /** Turn a table the workbench is already showing into a styled .xlsx.
  * The client posts exactly what's on screen, so the file and the view can
@@ -8,11 +27,14 @@ import { requireAuth } from "@/lib/auth";
 export async function POST(req: Request) {
   const auth = await requireAuth();
   if (auth instanceof NextResponse) return auth;
-  const body = (await req.json()) as {
-    sheet?: string;
-    header?: string[];
-    rows?: (string | number | null)[][];
-  };
+  const parsed = ExportBody.safeParse(await req.json().catch(() => null));
+  if (!parsed.success) {
+    return NextResponse.json(
+      { error: parsed.error.issues[0]?.message ?? "invalid export" },
+      { status: 400 }
+    );
+  }
+  const body = parsed.data;
   const header = body.header ?? [];
   const rows = body.rows ?? [];
   if (header.length === 0) {

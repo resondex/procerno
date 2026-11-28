@@ -3,9 +3,11 @@ import { z } from "zod";
 import { store } from "@/lib/store";
 import { planNextRun } from "@/lib/engine/surfaces";
 import { detailProjectRow } from "@/lib/project_list";
+import { currentEngineId, currentEngineIds, getEngine } from "@/lib/engine/providers";
 import {
   isStaff,
   getPlanFor,
+  planAllowsEngine,
   requireAuth,
   requireProject,
   PLAN_TRACKER_LIMITS,
@@ -119,6 +121,37 @@ export async function PATCH(
         { error: "Scheduled runs are a Pro feature — upgrade to automate" },
         { status: 403 }
       );
+    }
+  }
+  // The engine list is checked before anything is written, so a refused
+  // list leaves the whole request unapplied.
+  if (parsed.data.engines) {
+    // Every id must be a registered engine. Retired ids stay accepted (they
+    // are still registered and collect on their successors, the same way the
+    // create route resolves them); the list is stored as sent.
+    const unknown = parsed.data.engines.filter((m) => !getEngine(m));
+    if (unknown.length > 0) {
+      return NextResponse.json(
+        { error: `Unknown engine id(s): ${unknown.join(", ")}` },
+        { status: 400 }
+      );
+    }
+    // Only engines being ADDED are held to the plan's allowance (checked as
+    // their successors, like the runs route): a panel set up earlier stays
+    // editable even where it carries engines the plan no longer includes.
+    const had = new Set(currentEngineIds(project.engine_set ?? []));
+    const added = parsed.data.engines.filter((m) => !had.has(currentEngineId(m)));
+    if (added.length > 0) {
+      const plan = await getPlanFor(auth);
+      const blocked = added.filter((m) => !planAllowsEngine(plan, m));
+      if (blocked.length > 0) {
+        return NextResponse.json(
+          {
+            error: `Your ${plan} plan does not include: ${blocked.join(", ")}. Uncheck them, or upgrade to add them.`,
+          },
+          { status: 403 }
+        );
+      }
     }
   }
   if (parsed.data.schedule) {

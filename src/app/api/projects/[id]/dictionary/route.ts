@@ -49,7 +49,8 @@ const actionSchema = z.object({
   /** move_alias: where the alias goes — an active entry, Other, or Ignore. */
   to: z.enum(["entry", "other", "ignore"]).optional(),
   /** confirm: names the user has signed off on in the Identify view. */
-  names: z.array(z.string().trim().min(1)).max(500).optional(),
+  // Raised 500 -> 2000 (2026-11-28): sized well above the largest real board.
+  names: z.array(z.string().trim().min(1)).max(2000).optional(),
   /** set_parent: the parent-company label (null clears). rename_parent: the
    * current label, with displayName carrying the new one. */
   parent: z.string().trim().min(1).max(80).nullable().optional(),
@@ -60,7 +61,9 @@ const actionSchema = z.object({
 });
 
 const batchSchema = z.object({
-  actions: z.array(actionSchema).min(1).max(300),
+  // Raised 300 -> 1000 (2026-11-28): the largest real gate commit so far was
+  // 107 actions, and a big board could pass 300.
+  actions: z.array(actionSchema).min(1).max(1000),
 });
 
 type Action = z.infer<typeof actionSchema>;
