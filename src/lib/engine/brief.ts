@@ -3744,7 +3744,8 @@ export async function computeBriefCached(run: Run, project: Project, request: Br
   const setupDecision = await store.getSetupDecision(project.id);
   const extras = [setupDecision, `ctx:${CONTEXT_JUDGE_VERSION}:${CONTEXT_JUDGE_MODEL}`, `resolve:${RESOLVE_VERSION}`];
   const projectHash = createHash("sha256")
-    .update(JSON.stringify([project.brand, project.competitors, project.engine_set, ...extras]))
+    // The category rides the key, as in cachedView (a category edit changes the Brief's wording).
+    .update(JSON.stringify([project.brand, project.category, project.competitors, project.engine_set, ...extras]))
     .digest("hex")
     .slice(0, 12);
   // The fold (2026-11-09): the brief embeds summary insights and map figures,

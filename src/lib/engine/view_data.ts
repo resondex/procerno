@@ -492,7 +492,8 @@ export async function cachedView<T>(
   // Every view resolves names through brand_resolve; its version re-keys them all.
   extras.push(`resolve:${RESOLVE_VERSION}`);
   const projectHash = createHash("sha256")
-    .update(JSON.stringify(extras.length === 0 ? [project.brand, project.competitors, project.engine_set] : [project.brand, project.competitors, project.engine_set, ...extras]))
+    // The category rides the key: a category edit changes what views say (nouns, the AI's own words for the products).
+    .update(JSON.stringify([project.brand, project.category, project.competitors, project.engine_set, ...extras]))
     .digest("hex")
     .slice(0, 12);
   const prefix = `${name}:${version}:${run.id}:`;
