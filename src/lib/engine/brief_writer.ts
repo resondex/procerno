@@ -960,11 +960,46 @@ export async function writeWith(
   return { memo, written: false, reason: first?.kind ?? "shape" };
 }
 
-export async function writeBrief(memo: BriefMemo, ctx: WriteContext): Promise<{ memo: BriefMemo; written: boolean; reason?: string }> {
+/** How long a frame whose writing failed its guards twice is served composed before a reader's open tries again.
+ * The marker's key carries the sheet hash, so a changed sheet tries at once. */
+const FAILED_TTL_MS = 24 * 3600 * 1000;
+const failedKeyOf = (writtenKey: string) => `brief_write_failed:${writtenKey.slice("brief_write:".length)}`;
+/** One write per (frame, sheet) at a time in this process: concurrent opens of one frame share one call. */
+const inflight = new Map<string, Promise<{ memo: BriefMemo; written: boolean; reason?: string }>>();
+
+/**
+ * A frame's written memo: the saved one, else one writing (two attempts under the guards). A frame that failed its
+ * guards twice is remembered for about a day (written:false, reason "failed_recently") so a reader's open does not
+ * pay two calls again. `force` (the warms - prewarmWrittenBriefs and the hand-run warm script through it) bypasses
+ * that marker and tries; a warm that fails again refreshes it.
+ */
+export async function writeBrief(
+  memo: BriefMemo,
+  ctx: WriteContext,
+  opts: { force?: boolean } = {}
+): Promise<{ memo: BriefMemo; written: boolean; reason?: string }> {
   const model = BRIEF_WRITER_MODEL;
   if (!model.startsWith("claude")) return { memo, written: false, reason: "unavailable" };
   const sheet = factSheet(memo);
   const key = writtenCacheKey(model, ctx, memo.frame, sheet.text);
+  const running = inflight.get(key);
+  if (running) return running.then((r) => (r.written ? r : { ...r, memo }));
+  const p = writeBriefOnce(memo, ctx, key, model, !!opts.force);
+  inflight.set(key, p);
+  try {
+    return await p;
+  } finally {
+    if (inflight.get(key) === p) inflight.delete(key);
+  }
+}
+
+async function writeBriefOnce(
+  memo: BriefMemo,
+  ctx: WriteContext,
+  key: string,
+  model: string,
+  force: boolean
+): Promise<{ memo: BriefMemo; written: boolean; reason?: string }> {
   const { store } = await import("../store");
   try {
     const raw = await store.cacheGet(key, CACHE_TTL_MS);
@@ -974,6 +1009,11 @@ export async function writeBrief(memo: BriefMemo, ctx: WriteContext): Promise<{ 
   }
   // A saved memo is served with or without a key (a snapshot of live has none); only writing a new one needs it.
   if (!process.env.ANTHROPIC_API_KEY) return { memo, written: false, reason: "unavailable" };
+  const failedKey = failedKeyOf(key);
+  if (!force) {
+    const failed = await store.cacheGet(failedKey, FAILED_TTL_MS).catch(() => null);
+    if (failed) return { memo, written: false, reason: "failed_recently" };
+  }
   const { withCostContext, logCost } = await import("../cost_log");
   const { anthropicClient } = await import("./providers");
   const { fromAnthropicUsage } = await import("./usage");
@@ -1007,6 +1047,11 @@ export async function writeBrief(memo: BriefMemo, ctx: WriteContext): Promise<{ 
   if (result.written) {
     await store
       .cacheSet(key, JSON.stringify(result.memo), { brand: ctx.brand, ...(ctx.projectId ? { projectId: ctx.projectId } : {}) })
+      .catch(() => {});
+  } else if (result.reason !== "unavailable") {
+    // Failed its guards twice: remembered briefly (an unreachable writer is not remembered - it may be back next open).
+    await store
+      .cacheSet(failedKey, result.reason ?? "shape", { brand: ctx.brand, ...(ctx.projectId ? { projectId: ctx.projectId } : {}) })
       .catch(() => {});
   }
   return result;
@@ -1088,10 +1133,11 @@ export async function prewarmWrittenBriefs(
       }
       // One more try on a rejected or failed write: a model reply varies call to call, so a frame that
       // fails once usually passes the next time. The reason is logged so a skip is never silent.
-      let r = await writeBrief(memo, ctx);
+      // A warm bypasses the failed-recently marker (it is a deliberate try).
+      let r = await writeBrief(memo, ctx, { force: true });
       if (!r.written && r.reason !== "unavailable" && Date.now() < deadlineMs) {
         console.warn(`written brief: ${project.brand} ${frame} not written (${r.reason ?? "unknown"}) - trying once more`);
-        r = await writeBrief(memo, ctx);
+        r = await writeBrief(memo, ctx, { force: true });
       }
       if (r.written) out.written++;
       else {

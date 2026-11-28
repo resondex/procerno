@@ -26,7 +26,7 @@ const mostOfLost = (st: import("./stat_registry").Stat | undefined) => {
 import { COMMON_WORDS } from "./everyday_words";
 import { condLabel } from "./panel_text";
 import { isDefaultCondition } from "./condition_groups";
-import { cell, loadViewData, requestOf, VIEW_CACHE_MS, viewCacheOff, type RateCell, type ViewData, type ViewRequest } from "./view_data";
+import { cell, checkRequest, loadViewData, requestOf, sameRequest, VIEW_CACHE_MS, viewCacheOff, type RateCell, type ViewData, type ViewRequest } from "./view_data";
 import { viewsOf } from "./views";
 import type { AnalysisMapView, Position } from "./analysis_types";
 import {
@@ -3338,6 +3338,18 @@ export interface BriefRequest extends ViewRequest {
   subject?: string;
 }
 
+/** The stat registry once per map object: the map is the shared memoized compute (read-only by contract) and the
+ * registry is derived from it alone, so every Brief of one load (each subject) reads one registry. */
+const registries = new WeakMap<object, ReturnType<typeof buildStatRegistry>>();
+function statRegistryOf(map: AnalysisMapView): ReturnType<typeof buildStatRegistry> {
+  let reg = registries.get(map);
+  if (!reg) {
+    reg = buildStatRegistry(map);
+    registries.set(map, reg);
+  }
+  return reg;
+}
+
 export async function computeBrief(data: ViewData, request: BriefRequest = {}): Promise<BriefView> {
   const eng: ViewRequest = request.engines ? { engines: request.engines } : {};
   // The summary and the map (placements of the full ranked list, cell stats) from the per-load shared computes
@@ -3379,7 +3391,7 @@ export async function computeBrief(data: ViewData, request: BriefRequest = {}): 
   const { verdicts } = stripVerdicts(inputs, summary);
 
   // Every number the cards draw, where each fact is drawn, and the figures this Brief prints.
-  const reg = buildStatRegistry(map);
+  const reg = statRegistryOf(map);
   const drawn = new Map<string, Stat[]>();
   for (const st of reg.all()) {
     if (!st.fact || st.id.includes("#")) continue;
@@ -3735,13 +3747,20 @@ const BRIEF_VERSION = "bf52"; // bf52 (2026-11-18, the floor rulings): a named w
  * its LIKE prefix exactly as cachedView's does.
  */
 export async function computeBriefCached(run: Run, project: Project, request: BriefRequest = {}): Promise<BriefView | null> {
-  const r: BriefRequest = { ...requestOf(request) };
+  const asked: BriefRequest = { ...requestOf(request) };
+  // Unknown engines and an off-panel set are checked against the run before the cache (view_data.checkRequest).
+  const checked = await checkRequest(run, project, asked);
+  if (!checked) return null;
+  const r: BriefRequest = { ...checked };
   const sub = request.subject?.trim() ? matchKey(request.subject) : "";
   if (sub && sub !== matchKey(project.brand)) r.subject = request.subject!.trim();
-  const source = await store.getCodesSource(project.id);
+  // The independent reads before a cache hit run together.
+  const [source, rev, setupDecision] = await Promise.all([
+    store.getCodesSource(project.id),
+    cachedRunRevision(run.id),
+    store.getSetupDecision(project.id),
+  ]);
   if (!source) return null;
-  const rev = await cachedRunRevision(run.id);
-  const setupDecision = await store.getSetupDecision(project.id);
   const extras = [setupDecision, `ctx:${CONTEXT_JUDGE_VERSION}:${CONTEXT_JUDGE_MODEL}`, `resolve:${RESOLVE_VERSION}`];
   const projectHash = createHash("sha256")
     // The category rides the key, as in cachedView (a category edit changes the Brief's wording).
@@ -3754,20 +3773,32 @@ export async function computeBriefCached(run: Run, project: Project, request: Br
   // re-writes nothing.
   const prefix = `brief:${BRIEF_VERSION}.${ANALYSIS_MAP_VERSION}.${BRAND_SUMMARY_VERSION}:${run.id}:`;
   const base = `${prefix}${source}:${project.dictionary_version}:${projectHash}:${rev}`;
-  let key = base;
-  if (r.subject !== undefined) key += `:sub:${createHash("sha256").update(matchKey(r.subject)).digest("hex").slice(0, 12)}`;
-  if (r.engines !== undefined) key += `:eng:${createHash("sha256").update(r.engines.join(",")).digest("hex").slice(0, 12)}`;
+  const eng = r.engines !== undefined ? `:eng:${createHash("sha256").update(r.engines.join(",")).digest("hex").slice(0, 12)}` : "";
+  const targetKey = base + eng;
+  const key = r.subject !== undefined ? `${base}:sub:${createHash("sha256").update(matchKey(r.subject)).digest("hex").slice(0, 12)}${eng}` : targetKey;
   const cacheOn = rev !== null && !viewCacheOff();
+  const readKey = async (k: string) => {
+    const raw = await store.cacheGet(k, VIEW_CACHE_MS);
+    return raw ? (JSON.parse(raw) as BriefView) : null;
+  };
   if (cacheOn) {
-    const raw = await store.cacheGet(key, VIEW_CACHE_MS);
-    if (raw) return JSON.parse(raw) as BriefView;
+    const hit = await readKey(key);
+    if (hit) return hit;
+    // A subject the saved target Brief does not list is not a subject: the target Brief answers it (the client
+    // only ever sends a name from that list), and no row is saved under a new key.
+    if (r.subject !== undefined) {
+      const own = await readKey(targetKey);
+      if (own && !own.subjects.some((s) => matchKey(s) === matchKey(r.subject!))) return own;
+    }
   }
-  const data = await loadViewData(run, project, { setupDecision: true, judge: true });
+  const data = await loadViewData(run, project, { setupDecision: true, judge: true }, { source, setupDecision });
   if (!data) return null;
   data.revision = rev;
-  const view = await computeBrief(data, r);
-  if (cacheOn && !data.judgeIncomplete) {
-    await store.cacheSet(key, JSON.stringify(view), { brand: project.brand, category: project.category, projectId: project.id });
+  const view = await computeBrief(data, { ...asked, ...(r.subject !== undefined && { subject: r.subject }) });
+  // A subject that resolved to nothing computes the target Brief: it is saved under the target's key, never its own.
+  const fellBack = r.subject !== undefined && matchKey(view.subject) === matchKey(project.brand);
+  if (cacheOn && !data.judgeIncomplete && sameRequest(asked, checked)) {
+    await store.cacheSet(fellBack ? targetKey : key, JSON.stringify(view), { brand: project.brand, category: project.category, projectId: project.id });
     await store.cachePurge(prefix, base);
   }
   return view;

@@ -337,6 +337,10 @@ export interface ConditionKeysCache {
    * never share an entry. */
   scope: string;
   meta: { brand: string; category: string; projectId: string };
+  /** Called when a model key is present but the embedding call failed and the
+   * stem fallback was used: the compute must not be saved (a saved view would
+   * keep the fallback grouping forever). */
+  onFail?: () => void;
 }
 
 /** The run-scoped key-map cache entry for one (scope, purpose, size path,
@@ -392,6 +396,12 @@ export async function conditionKeysFor(
   const group = (c: Map<string, number>) =>
     opts.large ? conditionKeyMapLarge(c, exclude, purpose) : conditionKeyMap(c, exclude, purpose);
   const { read, write } = keyMapCache(opts.cache, purpose, opts.large ? "L" : "S", CONDITION_TAU, exclude);
+  // A non-empty grouping with no embedding key at all is the stem fallback after a failed call (a real pass always
+  // founds at least one cluster); with a key present that compute is marked so its views are not saved.
+  const failed = (m: Map<string, string>) => {
+    if (m.size > 0 && [...m.values()].every((v) => !v.startsWith("e:"))) opts.cache?.onFail?.();
+    return m;
+  };
   if (!process.env.OPENAI_API_KEY) {
     // A saved key map is read with or without a key (a snapshot of live has none); with none saved, the stem
     // fallback runs per wording as before.
@@ -412,13 +422,13 @@ export async function conditionKeysFor(
       for (const c of counts.keys()) out.set(c, hit.get(c)!);
       return out;
     }
-    const m = await group(counts);
+    const m = failed(await group(counts));
     await write(m).catch(() => {});
     return m;
   }
   let fullMap: Map<string, string> | null = await read();
   if (!fullMap) {
-    fullMap = await group(full());
+    fullMap = failed(await group(full()));
     await write(fullMap).catch(() => {});
   }
   const out = new Map<string, string>();

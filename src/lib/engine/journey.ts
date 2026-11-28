@@ -1,7 +1,7 @@
 import { STATION_LABEL, stationQuestion, viewsOf, type StationKey } from "./views";
 import { cachedView, requestOf, type RateCell, type ViewData, type ViewRequest } from "./view_data";
 import { sharedRunFacts, cardCondRows, WTB, type CardCondRow } from "./facts/overview_facts";
-import { computeTypeDetail, ctxOf, type Ctx, type TypeDetailBundle } from "./facts/type_detail";
+import { ctxOf, sharedTypeDetail, type Ctx, type TypeDetailBundle } from "./facts/type_detail";
 import { OVERVIEW_FLOORS as OF, seldomOf, leadsFirst } from "./facts/measure_book";
 import { parseFactId, type FactCell } from "./facts/statements";
 import type { QuestionType } from "./facts/answer_facts";
@@ -324,8 +324,8 @@ export async function computeJourneyFromData(data: ViewData, request: ViewReques
   const rf = await sharedRunFacts(data, eng);
   const c = ctxOf(data, rf, request);
   const cAll = ctxOf(data, rf, eng);
-  const pinned: TypeDetailBundle = await computeTypeDetail(data, request);
-  const all: TypeDetailBundle = filtered ? await computeTypeDetail(data, eng) : pinned;
+  const pinned: TypeDetailBundle = await sharedTypeDetail(data, request);
+  const all: TypeDetailBundle = filtered ? await sharedTypeDetail(data, eng) : pinned;
   if (rf.set.facts.length === 0) return null;
   const invariantParts: StationPart[] = filtered ? ["picks", "arguments", "reasons"] : [];
   const category = data.project.category;

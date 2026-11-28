@@ -68,6 +68,11 @@ function judgeKey(projectId: string, name: string): string {
   return `ctx_judge:${CONTEXT_JUDGE_VERSION}:${CONTEXT_JUDGE_MODEL}:${projectId}:${createHash("sha256").update(norm).digest("hex")}`;
 }
 
+/** Failed attempts on one name (unparseable reply, timeout, error), kept beside its verdict key. After
+ * MAX_TRIES the name is saved as a null verdict, so one unanswerable name never keeps views uncached. */
+const triesKeyOf = (verdictKey: string) => `ctx_judge_tries:${verdictKey.slice("ctx_judge:".length)}`;
+const MAX_TRIES = 3;
+
 /** Every brand-string field of a code row. Only the choice schema's
  * decision-rule choices are brand names; the enum schemas carry verdict
  * words (keep/leave, worth/cheaper, ...). */
@@ -146,7 +151,9 @@ export async function judgeContextName(
   try {
     const m = JSON.parse(text.slice(text.indexOf("{"), text.lastIndexOf("}") + 1)) as { maker?: unknown };
     if (m.maker === null) return null;
-    if (typeof m.maker === "string" && m.maker.trim()) return verdictMaker(m);
+    // An explicit empty maker is the judge saying no one offers it: a null verdict, not an unanswered call.
+    if (typeof m.maker === "string" && !m.maker.trim()) return null;
+    if (typeof m.maker === "string") return verdictMaker(m);
   } catch {
     /* unparseable - stays unjudged */
   }
@@ -328,6 +335,26 @@ async function judgeSlab(
     .map((e) => e.canonical);
   const deadline = deadlineAt ?? Date.now() + DEADLINE_MS;
   let done = 0;
+  const triesKeys = slab.map((i) => triesKeyOf(keys[i]));
+  let tries: Map<string, string>;
+  try {
+    tries = await store.cacheGetMany(triesKeys, CACHE_TTL_MS);
+  } catch {
+    tries = new Map();
+  }
+  // A failed attempt is counted; the MAX_TRIES-th saves a null verdict (no maker), which completes the name.
+  const failed = async (i: number, k: string) => {
+    const tk = triesKeyOf(keys[i]);
+    const n = (Number(tries.get(tk) ?? "0") || 0) + 1;
+    if (n >= MAX_TRIES) {
+      done++;
+      nulls.add(k);
+      await store.cacheSet(keys[i], JSON.stringify({ maker: null }), input.meta).catch(() => {});
+      return;
+    }
+    tries.set(tk, String(n));
+    await store.cacheSet(tk, String(n), input.meta).catch(() => {});
+  };
   await withCostContext({ purpose: "views:resolve", projectId: input.project.id }, async () => {
     let next = 0;
     await Promise.all(
@@ -340,13 +367,17 @@ async function judgeSlab(
               judgeContextName({ name: a.name, category: input.project.category, roster, snippets: snippetsOf(a) }),
               new Promise<undefined>((r) => setTimeout(() => r(undefined), 15_000).unref?.()),
             ]);
-            if (maker === undefined) continue;
+            if (maker === undefined) {
+              await failed(i, k);
+              continue;
+            }
             done++;
             if (maker) judged.set(k, maker);
             else nulls.add(k);
             await store.cacheSet(keys[i], JSON.stringify({ maker }), input.meta).catch(() => {});
           } catch (err) {
             console.error("context judge failed open:", err);
+            await failed(i, k);
           }
         }
       })

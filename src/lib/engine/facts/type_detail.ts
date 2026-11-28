@@ -22,7 +22,7 @@ import { matchKey } from "../../brand_key";
 import { ENGINES, engineDisplayLabel, engineFacets } from "../providers";
 import { conditionKeysFor, conditionStemKey } from "../condition_groups";
 import { excludedWords } from "../definition_overlap";
-import { cachedView, condCache, requestOf, type ViewData, type ViewRequest } from "../view_data";
+import { cachedView, computeMemo, condCache, requestOf, type ViewData, type ViewRequest } from "../view_data";
 import type { DossierTheme } from "../reason_themes";
 import type { HeadToHeadRow, HeadToHeadView, HeadToHeadViews, HeadToHeadSlice } from "../view_types";
 import { roleOf } from "../view_types";
@@ -1062,8 +1062,23 @@ export async function computeTypeDetail(data: ViewData, request: ViewRequest = {
   };
 }
 
+/** One bundle compute per load, request and buying situation (computeMemo keys the engine set; the room picks its
+ * own memo), shared by the journey and the type-detail view. The result is READ-ONLY to every caller. */
+const bundleMemos = new Map<string, ReturnType<typeof computeMemo<TypeDetailBundle>>>();
+export function sharedTypeDetail(data: ViewData, request: ViewRequest = {}): Promise<TypeDetailBundle> {
+  const room = request.room;
+  const name = room === undefined ? "type_detail" : `type_detail:room:${room}`;
+  let memo = bundleMemos.get(name);
+  if (!memo) {
+    memo = computeMemo<TypeDetailBundle>(name);
+    bundleMemos.set(name, memo);
+  }
+  const eng: ViewRequest = request.engines ? { engines: request.engines } : {};
+  return memo.get(data, eng, (d) => computeTypeDetail(d, room === undefined ? eng : { ...eng, room }));
+}
+
 /** The bundle through the view cache (it reads the setup decision for the price lines and the code groups map). */
 export function computeTypeDetailCached(run: Run, project: Project, request: ViewRequest = {}): Promise<TypeDetailBundle | null> {
   const r = requestOf(request, true);
-  return cachedView("type_detail", TYPE_DETAIL_VERSION, run, project, (d) => computeTypeDetail(d, r), { setupDecision: true, codeGroups: true, judge: true }, r);
+  return cachedView("type_detail", TYPE_DETAIL_VERSION, run, project, (d) => sharedTypeDetail(d, r), { setupDecision: true, codeGroups: true, judge: true }, r);
 }

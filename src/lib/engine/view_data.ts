@@ -146,6 +146,43 @@ export function requestOf(req: ViewRequest = {}, allowRoom = false): ViewRequest
   return out;
 }
 
+/**
+ * A view request checked against the run before it reaches the cache (unknown values never compute and save a
+ * row under a new key). `engines` is intersected with the run's panel as the run records it (the project's engine
+ * set on the run's engines, else the run's engines - corePanel's rule without loading the answers); a set equal to
+ * that panel keys as no set, and a set with nothing on it is refused. `room` must be a buying situation one of the
+ * project's cells is pinned to, else refused. Null = refused (the caller answers as for no view).
+ */
+export async function checkRequest(run: Run, project: Project, request: ViewRequest): Promise<ViewRequest | null> {
+  const out: ViewRequest = {};
+  if (request.room !== undefined) {
+    const intents = await store.listIntents(project.id);
+    if (!intents.some((i) => i.situation === request.room)) return null;
+    out.room = request.room;
+  }
+  if (request.engines !== undefined) {
+    const panel = runPanel(run, project);
+    const keep = request.engines.filter((e) => panel.has(e));
+    if (keep.length === 0) return null;
+    if (keep.length < panel.size) out.engines = keep;
+  }
+  return out;
+}
+
+/** The run's panel from its own record (see checkRequest). */
+function runPanel(run: Run, project: Project): Set<string> {
+  const sampled = new Set([...run.models, run.model]);
+  const declared = project.engine_set.filter((m) => sampled.has(m));
+  return new Set(declared.length > 0 ? declared : sampled);
+}
+
+/** True when the checked request is the asked one. The view computes from the asked request (its closure holds it),
+ * so a view whose request was narrowed or collapsed by checkRequest is served from the checked key when saved there,
+ * but a fresh compute of it is never saved under that key. */
+export function sameRequest(asked: ViewRequest, checked: ViewRequest): boolean {
+  return (asked.room ?? null) === (checked.room ?? null) && (asked.engines ?? []).join(",") === (checked.engines ?? []).join(",");
+}
+
 /** The answers a view counts on the core panel. `uncoded` = pool answers
  * with no code row under the source. With `room`, only that room's cells. */
 export function poolOf(
@@ -402,15 +439,17 @@ async function readShared(run: Run, project: Project, source: string): Promise<S
 export async function loadViewData(
   run: Run,
   project: Project,
-  opts: ViewExtras = {}
+  opts: ViewExtras = {},
+  /** Values the caller already read before its cache check (cachedView, the brief) - not read again. */
+  pre: { source?: string; setupDecision?: string | null; codeGroups?: string | null } = {}
 ): Promise<ViewData | null> {
-  const source = await store.getCodesSource(project.id);
+  const source = pre.source ?? (await store.getCodesSource(project.id));
   if (!source) return null;
   const key = await sharedKey(run, project, source);
   const [shared, setupDecision, codeGroups] = await Promise.all([
     loadMemo.get(key, () => readShared(run, project, source)),
-    opts.setupDecision ? store.getSetupDecision(project.id) : Promise.resolve(undefined),
-    opts.codeGroups ? store.getCodeGroups(project.id) : Promise.resolve(undefined),
+    !opts.setupDecision ? Promise.resolve(undefined) : pre.setupDecision !== undefined ? Promise.resolve(pre.setupDecision) : store.getSetupDecision(project.id),
+    !opts.codeGroups ? Promise.resolve(undefined) : pre.codeGroups !== undefined ? Promise.resolve(pre.codeGroups) : store.getCodeGroups(project.id),
   ]);
   const { codes, responses, prompts, intents, dictionary, names } = shared;
   const data: ViewData = {
@@ -479,15 +518,25 @@ export async function cachedView<T>(
   opts: ViewExtras = {},
   request: ViewRequest = {}
 ): Promise<T | null> {
-  const source = await store.getCodesSource(project.id);
+  const asked = request;
+  const checked = await checkRequest(run, project, request);
+  if (!checked) return null;
+  request = checked;
+  // The independent reads before a cache hit run together.
+  const [source, rev, setupDecision, codeGroups, siteStamp] = await Promise.all([
+    store.getCodesSource(project.id),
+    cachedRunRevision(run.id),
+    opts.setupDecision ? store.getSetupDecision(project.id) : Promise.resolve(null),
+    opts.codeGroups ? store.getCodeGroups(project.id) : Promise.resolve(null),
+    opts.siteOwners ? siteOwnerStamp(project.id, run.id) : Promise.resolve(null),
+  ]);
   if (!source) return null;
-  const rev = await cachedRunRevision(run.id);
   // A view that reads a project record keys on it too (it can change without a prompt changing).
   const extras: (string | null)[] = [];
-  if (opts.setupDecision) extras.push(await store.getSetupDecision(project.id));
-  if (opts.codeGroups) extras.push(await store.getCodeGroups(project.id));
+  if (opts.setupDecision) extras.push(setupDecision);
+  if (opts.codeGroups) extras.push(codeGroups);
   if (opts.judge) extras.push(`ctx:${CONTEXT_JUDGE_VERSION}:${CONTEXT_JUDGE_MODEL}`);
-  if (opts.siteOwners) extras.push(await siteOwnerStamp(project.id, run.id));
+  if (opts.siteOwners) extras.push(siteStamp);
   if (opts.sourceTies) extras.push(await sourceTiesStamp(project.id, run.id, source, rev));
   // Every view resolves names through brand_resolve; its version re-keys them all.
   extras.push(`resolve:${RESOLVE_VERSION}`);
@@ -511,13 +560,18 @@ export async function cachedView<T>(
     const raw = await store.cacheGet(key, VIEW_CACHE_MS);
     if (raw) return JSON.parse(raw) as T;
   }
-  const data = await loadViewData(run, project, opts);
+  const data = await loadViewData(run, project, opts, {
+    source,
+    ...(opts.setupDecision && { setupDecision }),
+    ...(opts.codeGroups && { codeGroups }),
+  });
   if (!data) return null;
   data.revision = rev;
   const view = await compute(data);
   // A half-judged view is served but never cached: the per-name verdict
-  // cache makes the next compute pay only for the remaining slab.
-  if (cacheOn && !data.judgeIncomplete) {
+  // cache makes the next compute pay only for the remaining slab. Nor is one computed
+  // from a request checkRequest narrowed (see sameRequest).
+  if (cacheOn && !data.judgeIncomplete && sameRequest(asked, request)) {
     await store.cacheSet(key, JSON.stringify(view), {
       brand: project.brand,
       category: project.category,
@@ -568,5 +622,9 @@ export function condCache(data: ViewData, scope: string, request: ViewRequest = 
     revision: data.revision,
     scope: scope + room,
     meta: { brand: data.project.brand, category: data.project.category, projectId: data.project.id },
+    // A failed grouping call (key present, stem fallback) leaves the compute unsaved, like a half-judged one.
+    onFail: () => {
+      data.judgeIncomplete = true;
+    },
   };
 }

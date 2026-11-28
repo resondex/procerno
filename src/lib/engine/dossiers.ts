@@ -5,7 +5,7 @@ import { brandHeadline, cardSourcesOf, type Lift, conversionOf, funnelRows, lift
 import type { RuleGroup } from "./rules_explorer";
 import { isDefaultCondition } from "./condition_groups";
 import { cachedView, poolOf, requestOf, type RateCell, type ViewData, type ViewRequest } from "./view_data";
-import { rankGroups, spreadRefs, themeTree, type AnswerRule, type DossierTheme, type ThemeEvidence, type ThemeMap } from "./reason_themes";
+import { rankGroups, slKey, spreadRefs, themeTree, type AnswerRule, type DossierTheme, type ThemeEvidence, type ThemeMap } from "./reason_themes";
 import { sharedRunThemes } from "./run_themes";
 import { clearsMatchupGap } from "./matchup_gap";
 import type { AnswerRef, PositionReceipt } from "./analysis_types";
@@ -211,10 +211,34 @@ export async function computeDossiers(data: ViewData, request: ViewRequest = {})
   // exactly these pools (towardListed / awayGroups are its towardPool /
   // awayPool), so the dt4 calls key identically. A failed pass leaves both
   // maps null and marks the view incomplete (served flat, never cached).
-  const rt = await sharedRunThemes(data, eng);
+  // do13: the theme maps are the WHOLE panel's (facts/conditions.ts reads them the same way), so an engine subset
+  // never pays its own theme calls and names its reasons as the full panel does. A subset's group carries the same id
+  // as its full-panel group (one condition grouping per run) but may be labelled by another wording, so each full
+  // map is re-keyed by the subset's labels through the group id.
+  const rt = await sharedRunThemes(data, {});
   const sitOf = rt.sitOf;
-  const towardMap: ThemeMap | null = rt.toward;
-  const awayMap: ThemeMap | null = rt.away;
+  const fullLabel = new Map<string, string>();
+  for (const g of rt.rules.rules.groups) fullLabel.set(g.id, g.label);
+  const relabel = (tm: ThemeMap | null, pool: RuleGroup[]): ThemeMap | null => {
+    if (!tm || !eng.engines) return tm;
+    const bySits = new Map<string, [string, number][]>();
+    for (const [k, idx] of tm.stOf) {
+      const cut = k.indexOf("\u0000");
+      const label = k.slice(cut + 1);
+      const xs = bySits.get(label) ?? [];
+      xs.push([k.slice(0, cut), idx]);
+      bySits.set(label, xs);
+    }
+    const stOf = new Map<string, number>();
+    for (const g of pool) {
+      const full = fullLabel.get(g.id);
+      if (full === undefined) continue;
+      for (const [sit, idx] of bySits.get(full) ?? []) stOf.set(slKey(sit, g.label), idx);
+    }
+    return { ...tm, stOf };
+  };
+  const towardMap: ThemeMap | null = relabel(rt.toward, towardListed);
+  const awayMap: ThemeMap | null = relabel(rt.away, awayGroups);
   const themesOf = (pool: RuleGroup[], base: number, tm: ThemeMap | null, evidence: ThemeEvidence) => themeTree(pool, base, tm, cellSets, sitOf, undefined, evidence);
   const routesBackThemes = themesOf(towardListed, towardCells, towardMap, { rules: shared.answerRules, side: "toward" });
   // do7: the open-choice buying situations' pick splits, for each dossier's "By buyer".
@@ -391,7 +415,7 @@ export async function computeDossiers(data: ViewData, request: ViewRequest = {})
 // sides pivot on") that read as contradictions across the two columns.
 // do6 (2026-11-09): option D - dossiers carry pick receipts for the one-panel slide-over; themes shared with the map via reason_themes.
 // do7 (2026-11-10): the one-panel redesign - rooms (its share beside yours per open-choice buying situation, from the map's brands), argsAll receipts, theme receipts and away routes; the routes and default lines say what sends buyers away instead of "reason".
-const DOSSIERS_VERSION = "do12"; // do12 (2026-11-18, the floor rulings): a brand's argument lift on the one rule (10 answers a side, no incidence gate, rows marked seldom; each end led by a row not seldom raised). // do11 (2026-11-13): grouped reasons tagged fixed by their own name only (reason_themes). // do10 (2026-11-13): the never-asked callout reads matchup_gap.ts (one rule with the unasked_rival finding) and points at the "Ask this matchup" action; // do9 (2026-11-12): a rival page's examples name only its own products; // do8 (2026-11-12): theme examples ranked one-way-first and by fit, with `to`
+const DOSSIERS_VERSION = "do13"; // do13 (2026-11-28): under an engine subset the reason themes are the whole panel's, re-keyed by the subset's labels through the group id - no theme calls per subset, and a subset's themed rows carry the full panel's theme names; the full panel is unchanged. // do12 (2026-11-18, the floor rulings): a brand's argument lift on the one rule (10 answers a side, no incidence gate, rows marked seldom; each end led by a row not seldom raised). // do11 (2026-11-13): grouped reasons tagged fixed by their own name only (reason_themes). // do10 (2026-11-13): the never-asked callout reads matchup_gap.ts (one rule with the unasked_rival finding) and points at the "Ask this matchup" action; // do9 (2026-11-12): a rival page's examples name only its own products; // do8 (2026-11-12): theme examples ranked one-way-first and by fit, with `to`
 // The fold (2026-11-09): dossiers embed map cells and summary numbers, so
 // their versions ride the key (see analysis_map's fold note).
 const DOSSIERS_KEY_VERSION = `${DOSSIERS_VERSION}.${ANALYSIS_MAP_VERSION}.${BRAND_SUMMARY_VERSION}`;
