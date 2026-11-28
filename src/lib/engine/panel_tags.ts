@@ -147,7 +147,8 @@ export function usualTone(here: KN, usual: KN, favourable = true): PanelTone {
   const p = rateOf(here);
   const q = rateOf(usual);
   if (p === 0 && q === 0) return "neutral";
-  const d = p === 0 && q > 0 ? -1 : usualDir(here, usual);
+  // The same closeness rule as the tags: a 0% inside the usual's range reads "about your usual", so it is neutral.
+  const d = usualDir(here, usual);
   if (d === 0) return "neutral";
   return (d > 0) === favourable ? "good" : "bad";
 }
