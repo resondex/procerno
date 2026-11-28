@@ -811,7 +811,8 @@ export const pgStore: Store = {
     const rows =
       userId === undefined
         ? await sql`SELECT * FROM projects ORDER BY created_at DESC`
-        : await sql`SELECT * FROM projects WHERE user_id = ${userId} OR user_id IS NULL ORDER BY created_at DESC`;
+        : // A signed-in account lists its own trackers only; unowned ones are staff-only (auth.ts projectAccess).
+          await sql`SELECT * FROM projects WHERE user_id = ${userId} ORDER BY created_at DESC`;
     return rows.map(rowToProject);
   },
 

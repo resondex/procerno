@@ -203,6 +203,13 @@ async function applyAction(
     if (!a.alias) return "move_alias needs alias";
     const norm = a.alias.trim().toLowerCase();
     if (!entry.aliases.includes(norm)) return `alias not on entry: ${a.alias}`;
+    // Check the landing place before detaching: a refused move must leave the
+    // alias where it was.
+    if (a.to === "entry" || a.to === undefined) {
+      const dest = resolveTarget(entries, a);
+      if (!dest || dest.status !== "active" || dest.id === entry.id)
+        return `move_alias target must be another active entry: ${a.mergeIntoId ?? a.mergeIntoName}`;
+    }
     await store.upsertDictionaryEntry({
       id: entry.id,
       projectId,
@@ -287,6 +294,8 @@ async function applyAction(
     const into = resolveTarget(entries, a);
     if (!into || into.status !== "active")
       return `merge target must be active: ${a.mergeIntoId ?? a.mergeIntoName}`;
+    // Merging an entry into itself would reject it and drop its aliases.
+    if (into.id === entry.id) return `cannot merge an entry into itself: ${entry.canonical}`;
     await store.upsertDictionaryEntry({
       id: into.id,
       projectId,

@@ -51,6 +51,17 @@ const hasRival = (pp: PositionPanel, name: string) => (pp.rivals ?? []).some((r)
 
 // ---------- the lazy load: the served map carries a stub per cell, the body comes from /cell_panel ----------
 
+/** Bumped by clearPanelCaches: a load started before the clear never fills the cache after it. */
+let cacheGen = 0;
+/** Drop every loaded card (cells and By rival pages). The hub calls it when it mounts - which it does afresh after a
+ *  dictionary edit or an assistant-set change - so an opened card is never the payload from before the edit. */
+export function clearPanelCaches() {
+  cacheGen++;
+  panelLoads.clear();
+  panelDone.clear();
+  acrossLoads.clear();
+  acrossDone.clear();
+}
 const panelLoads = new Map<string, Promise<CellPanelPayload>>();
 const panelDone = new Map<string, CellPanelPayload>();
 const panelKey = (runId: string, mapQuery: string, cellId: string) => `${runId}|${mapQuery}|${cellId}`;
@@ -61,15 +72,16 @@ function loadCellPanel(runId: string, mapQuery: string, cellId: string): Promise
   if (!p) {
     const q = new URLSearchParams(mapQuery.replace(/^\?/, ""));
     q.set("cell", cellId);
+    const gen = cacheGen;
     p = fetch(`/api/runs/${runId}/cell_panel?${q.toString()}`)
       .then(async (r) => {
         if (!r.ok) throw new Error(`This panel could not load (${r.status}).`);
         const d = (await r.json()) as CellPanelPayload;
-        panelDone.set(key, d);
+        if (gen === cacheGen) panelDone.set(key, d);
         return d;
       })
       .catch((e: Error) => {
-        panelLoads.delete(key);
+        if (gen === cacheGen) panelLoads.delete(key);
         throw e;
       });
     panelLoads.set(key, p);
@@ -503,15 +515,16 @@ function loadAcross(runId: string, mapQuery: string, name: string): Promise<Riva
   if (!p) {
     const q = new URLSearchParams(mapQuery.replace(/^\?/, ""));
     q.set("name", name);
+    const gen = cacheGen;
     p = fetch(`/api/runs/${runId}/rival_panel?${q.toString()}`)
       .then(async (r) => {
         if (!r.ok) throw new Error(`This panel could not load (${r.status}).`);
         const d = ((await r.json()) as { rival: RivalAcross | null }).rival;
-        acrossDone.set(key, d);
+        if (gen === cacheGen) acrossDone.set(key, d);
         return d;
       })
       .catch((e: Error) => {
-        acrossLoads.delete(key);
+        if (gen === cacheGen) acrossLoads.delete(key);
         throw e;
       });
     acrossLoads.set(key, p);

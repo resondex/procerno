@@ -136,11 +136,11 @@ export async function projectAccess(
     const m = memberships.find((x) => x.org_id === project.org_id);
     return m ? m.role : null;
   }
-  // Unowned (legacy) projects stay reachable.
-  if (project.user_id === null || project.user_id === auth.userId) {
-    return "owner";
-  }
-  return null;
+  // Unowned (legacy) projects belong to whoever is at the keyboard only when
+  // auth is off. With auth on they are staff-only (staff returned above):
+  // otherwise every signed-in account would own them.
+  if (project.user_id === null) return authEnabled() ? null : "owner";
+  return project.user_id === auth.userId ? "owner" : null;
 }
 
 const WRITE_ROLES: ProjectAccess[] = ["staff", "owner", "admin", "editor"];
@@ -158,7 +158,8 @@ export function canAccessProject(
   // dev-mode owner only when auth is off (with auth on it is a demo session).
   if (auth.shareProjectId) return auth.shareProjectId === project.id;
   if (auth.userId === null) return !authEnabled();
-  return project.user_id === null || project.user_id === auth.userId;
+  if (project.user_id === null) return !authEnabled();
+  return project.user_id === auth.userId;
 }
 
 export async function getPlanFor(auth: AuthContext): Promise<Plan> {

@@ -150,6 +150,12 @@ export async function POST(
   if (!parsed.success) {
     return NextResponse.json({ error: "invalid label" }, { status: 400 });
   }
+  // The answer must belong to this run: a label keyed on another tracker's
+  // response id would overwrite that tracker's verdict and move its revision.
+  const target = await store.getResponse(parsed.data.responseId);
+  if (!target || target.run_id !== id) {
+    return NextResponse.json({ error: "not found" }, { status: 404 });
+  }
   const canon = buildCanonicalizer(await store.getDictionary(project.id));
   await store.upsertAnswerLabel({
     projectId: project.id,

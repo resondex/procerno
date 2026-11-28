@@ -7,10 +7,10 @@ import { getBattery } from "@/lib/engine/suggest";
 import { generatePromptBattery } from "@/lib/engine/prompts";
 
 const schema = z.object({
-  brand: z.string().trim().min(1),
-  category: z.string().trim().min(1),
-  competitors: z.array(z.string().trim().min(1)).max(12).default([]),
-  audience: z.string().trim().optional(),
+  brand: z.string().trim().min(1).max(200),
+  category: z.string().trim().min(1).max(200),
+  competitors: z.array(z.string().trim().min(1).max(200)).max(12).default([]),
+  audience: z.string().trim().max(400).optional(),
   // Explicit regenerate clicks want fresh variation, not the cached battery.
   force: z.boolean().default(false),
 });

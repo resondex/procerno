@@ -1,6 +1,6 @@
 "use client";
 
-import { Fragment, createContext, useCallback, useContext, useEffect, useRef, useState } from "react";
+import { Fragment, createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import {
   DEFICIT_TRIAGES,
@@ -100,7 +100,7 @@ export function BodiesProvider({ runId, children }: { runId: string; children: R
   const cache = useRef(new Map<string, Body>());
   const asked = useRef(new Set<string>());
   const [blocked, setBlocked] = useState(false);
-  const [, setTick] = useState(0);
+  const [tick, setTick] = useState(0);
   const load = useCallback(
     async (ids: string[]) => {
       const want = [...new Set(ids)].filter((id) => !asked.current.has(id)).slice(0, EVIDENCE_CAP);
@@ -122,14 +122,18 @@ export function BodiesProvider({ runId, children }: { runId: string; children: R
         setTick((t) => t + 1);
       } catch {
         // let a later open try again
+        // No re-render here: a new context value would re-run every open
+        // reader's effect and post again at once, for as long as it fails.
         for (const id of want) asked.current.delete(id);
-        setTick((t) => t + 1);
       }
     },
     [runId]
   );
   const get = useCallback((id: string) => cache.current.get(id), []);
-  return <BodiesCtx.Provider value={{ get, load, blocked }}>{children}</BodiesCtx.Provider>;
+  // A new value only when bodies landed or the switch refused them.
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  const value = useMemo(() => ({ get, load, blocked }), [get, load, blocked, tick]);
+  return <BodiesCtx.Provider value={value}>{children}</BodiesCtx.Provider>;
 }
 
 function useBodies(ids: string[]): Bodies | null {

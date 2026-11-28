@@ -1,5 +1,6 @@
 "use client";
 
+import { clearPanelCaches } from "./panels_v2";
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import type { RateCell } from "@/lib/engine/view_data";
 import type { AnalysisDecision, AnalysisMapView, AnswerRef, MapBand, MapCell, MapRow, Triage } from "@/lib/engine/analysis_types";
@@ -111,6 +112,7 @@ export default function AnalysisHub({
   useEffect(() => {
     let live = true;
     onMapRef.current?.(undefined);
+    clearPanelCaches();
     fetch(`/api/runs/${runId}/analysis_map${q}`)
       .then(async (r) => {
         if (!r.ok) throw new Error(`The analysis could not load (${r.status}).`);

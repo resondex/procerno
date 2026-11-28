@@ -8,11 +8,14 @@ export async function GET() {
     hasOpenAIKey: Boolean(process.env.OPENAI_API_KEY),
   };
   try {
-    await store.listProjects();
+    // One keyed row, not every project row: this route needs no sign-in, so
+    // each hit must cost next to nothing.
+    await store.cacheGet("health_check", 1000);
     return NextResponse.json({ ok: true, driver, ...env });
   } catch (err) {
+    console.error("[health]", err);
     return NextResponse.json(
-      { ok: false, driver, ...env, error: String(err) },
+      { ok: false, driver, ...env, error: "database unreachable" },
       { status: 500 }
     );
   }

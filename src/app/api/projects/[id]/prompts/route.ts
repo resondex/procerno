@@ -6,7 +6,7 @@ import { requireAuth, requireProject } from "@/lib/auth";
 const schema = z.object({
   action: z.literal("replace"),
   promptId: z.string().min(1),
-  text: z.string().trim().min(4),
+  text: z.string().trim().min(4).max(2000),
 });
 
 /**
@@ -31,6 +31,11 @@ export async function POST(
   const old = prompts.find((p) => p.id === parsed.data.promptId);
   if (!old) {
     return NextResponse.json({ error: "prompt not found" }, { status: 404 });
+  }
+  // Already replaced (a double click, a replayed request): a second
+  // replacement would be asked beside the first on every wave.
+  if (old.retired) {
+    return NextResponse.json({ error: "prompt already retired" }, { status: 409 });
   }
   await store.retirePrompt(old.id);
   const [created] = await store.insertPrompts(id, [
