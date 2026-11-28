@@ -1,13 +1,6 @@
 import { store } from "../store";
 import { tagCosts, withCostContext } from "../cost_log";
-import {
-  coderUsageAccumulator,
-  CoderUnavailableError,
-  completeWithEngine,
-  engineAvailable,
-  extractCodingConsensus,
-  getEngine,
-} from "./providers";
+import { completeWithEngine, engineAvailable, getEngine } from "./providers";
 import { analyzePromptHealth } from "./prompt_health";
 import { prewarmContextVerdicts } from "./context_judge";
 import { prewarmSiteOwners } from "./site_owner";
@@ -22,16 +15,6 @@ import { coderSource } from "./coder";
 import { codeWaveChunk, coderBlockKey } from "./coding_wave";
 import { preflightDead, setRunNote } from "./run_notes";
 import type { Project, ResponseMetaRow, Run } from "../types";
-
-// Sized when a run sampled one engine from one vendor. A six-engine panel
-// spreads across four vendors, so 4 global slots left each vendor running
-// roughly one request at a time while the rest of the run waited.
-// A 420-answer run is ~121 minutes of API time (search engines take 20-27s
-// per answer because they genuinely browse). Wall-clock is that divided by
-// how many run at once, so this number IS the run duration. 32 lands near
-// four minutes; raise it if the vendors tolerate more, but watch for 429s —
-// retries make an over-subscribed run slower, not faster.
-const CONCURRENCY = Number(process.env.RUN_CONCURRENCY ?? 64);
 
 // Collection runs one worker pool PER VENDOR, sized to what each vendor's
 // rate limits actually tolerate (measured on the jira battery: OpenAI and
@@ -342,76 +325,10 @@ export async function findStalledRuns(staleMs = 45 * 60 * 1000): Promise<string[
 }
 
 /** Local driver: chunk in-process until the run reaches a terminal state. */
-/**
- * Re-code a run's stored answers without touching the vendors that produced
- * them. The text is already on disk and coding is a pure function of it, so a
- * coder change can be applied to existing data — and, more usefully, measured
- * against it: re-coding holds the answers constant, so any difference is the
- * coder change alone rather than the assistants having drifted that day.
- *
- * Costs roughly a third of a full run and takes well under a minute, since no
- * search engines are in the loop.
- */
-export async function recodeRun(runId: string): Promise<number> {
-  const run = await store.getRun(runId);
-  if (!run) throw new Error(`run ${runId} not found`);
-  const project = await store.getProject(run.project_id);
-  if (!project) throw new Error(`project ${run.project_id} not found`);
-  const ctx = {
-    targetBrand: project.brand,
-    knownBrands: [project.brand, ...project.competitors],
-    reasonCodes: project.reason_taxonomy,
-  };
-  tagCosts({ projectId: project.id, runId, purpose: "run:recode" });
-  const responses = await store.listResponses(runId);
-  let cursor = 0;
-  let recoded = 0;
-  // Holder object: a plain `let` assigned only inside the worker closure
-  // gets narrowed to `never` by control-flow analysis.
-  const outage: { err: CoderUnavailableError | null } = { err: null };
-  async function worker(): Promise<void> {
-    while (cursor < responses.length) {
-      const r = responses[cursor++];
-      try {
-        // Seeded from the stored usage: a re-code ADDS to the answer's coder
-        // spend - the first pass's tokens were still bought.
-        const meter = coderUsageAccumulator(r.coder_usage);
-        const coding = await extractCodingConsensus(r.text, {
-          ...ctx,
-          usageSink: meter.sink,
-        });
-        await store.writeResponseCoding(
-          r.id,
-          coding,
-          coding.coderProvenance,
-          coding.mentions,
-          meter.usage
-        );
-        recoded++;
-      } catch (err) {
-        if (err instanceof CoderUnavailableError) {
-          outage.err = err;
-          cursor = responses.length;
-          return;
-        }
-        // One answer failing keeps its previous coding rather than losing it.
-        console.error(`recode of response ${r.id} failed:`, err);
-      }
-    }
-  }
-  await Promise.all(
-    Array.from({ length: Math.min(CONCURRENCY, responses.length) }, worker)
-  );
-  if (outage.err) {
-    // Loud: a partially re-coded run is worse than an un-re-coded one, so the
-    // caller has to know rather than read it off a provenance column later.
-    throw new CoderUnavailableError(
-      `${outage.err.message} Re-code stopped after ${recoded} of ${responses.length} answers.`
-    );
-  }
-  console.log(`recoded ${recoded}/${responses.length} answers for run ${runId}`);
-  return recoded;
-}
+// recodeRun was removed on 2026-11-28 with the /api/runs/[id]/recode route:
+// it re-coded with the retired consensus coder into the old responses
+// columns, ignored the coding hold and held no lease, and no screen called
+// it. Reverting that commit restores both.
 
 /**
  * Everything a run owes after its last answer lands: unmatched names into the
@@ -441,7 +358,7 @@ const RETRY_SKIP_OUTPUT = 12_000;
 const RETRY_MEMORY_MS = 10 * 365 * 24 * 3600_000;
 const truncationRetryKey = (responseId: string) => `trunc_retry:${responseId}`;
 /** Answer bodies fetched per round trip while coding - a few waves of
- * CONCURRENCY workers, so a chunk that hits its deadline has read little it
+ * coding workers, so a chunk that hits its deadline has read little it
  * didn't code. */
 const CODING_BODY_PAGE = 256;
 
