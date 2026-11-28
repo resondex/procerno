@@ -41,7 +41,8 @@ export async function GET(
     return NextResponse.json({ error: `at most ${MAX_IDS} ids` }, { status: 400 });
   }
 
-  const meta = await store.listResponseMeta(id);
+  // Only the requested ids are read - not the whole run's meta rows.
+  const meta = await store.listResponseMetaByIds(id, ids);
   const byId = new Map(meta.map((r) => [r.id, r]));
   if (ids.some((x) => !byId.has(x))) {
     return NextResponse.json({ error: "not found" }, { status: 404 });

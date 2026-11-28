@@ -1,7 +1,7 @@
 "use client";
 
 import { clearPanelCaches } from "./panels_v2";
-import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type { RateCell } from "@/lib/engine/view_data";
 import type { AnalysisDecision, AnalysisMapView, AnswerRef, MapBand, MapCell, MapRow, Triage } from "@/lib/engine/analysis_types";
 import type { Dossier, DossiersView } from "@/lib/engine/dossiers";
@@ -181,9 +181,16 @@ export default function AnalysisHub({
     [decision]
   );
 
-  if (error) return page ? <div className="card px-5 py-4 text-[13px] text-danger">{error}</div> : null;
-  if (map === undefined) return page ? <div className={`card px-5 py-4 ${T.sec}`}>Reading the coded answers...</div> : null;
-  if (map === null) return null;
+  // The matchup queue loads alongside the map: its provider wraps every state
+  // of the hub (it was mounted - and fetched - only once the map resolved).
+  const wrap = (node: ReactNode) => (
+    <MatchupProvider projectId={projectId} dossiers={list}>
+      {node}
+    </MatchupProvider>
+  );
+  if (error) return wrap(page ? <div className="card px-5 py-4 text-[13px] text-danger">{error}</div> : null);
+  if (map === undefined) return wrap(page ? <div className={`card px-5 py-4 ${T.sec}`}>Reading the coded answers...</div> : null);
+  if (map === null) return wrap(null);
 
   const you = map.shareOfDecided.find((s) => s.you);
   const ctx: PanelCtx = {
@@ -207,9 +214,8 @@ export default function AnalysisHub({
     onGo("map");
   };
 
-  return (
+  return wrap(
     <BodiesProvider runId={runId}>
-      <MatchupProvider projectId={projectId} dossiers={list}>
       <ExamplesHost>
         <div className="pa-root">
           <style>{TIER_CSS}</style>
@@ -233,7 +239,6 @@ export default function AnalysisHub({
           {panel && <SlideOver view={panel} ctx={ctx} />}
         </div>
       </ExamplesHost>
-      </MatchupProvider>
     </BodiesProvider>
   );
 }

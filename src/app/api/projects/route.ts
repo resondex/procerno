@@ -11,6 +11,7 @@ import {
   requireMember,
 } from "@/lib/auth";
 import { ownsSetup, tagCosts } from "@/lib/cost_log";
+import { listProjectRow } from "@/lib/project_list";
 import { generatePromptBattery } from "@/lib/engine/prompts";
 import { seedDictionary } from "@/lib/engine/suggest";
 import { availableEngines, currentEngineIds, ENGINES, getEngine } from "@/lib/engine/providers";
@@ -101,7 +102,8 @@ export async function GET() {
   // One roundtrip for every tracker's newest run (was listRuns per
   // project, every run row shipped to read [0]).
   const latest = await store.latestRuns(projects.map((p) => p.id));
-  const withRuns = projects.map((p) => ({ ...p, latestRun: latest[p.id] ?? null }));
+  // The list ships without the gate-only blobs (listProjectRow).
+  const withRuns = projects.map((p) => ({ ...listProjectRow(p), latestRun: latest[p.id] ?? null }));
   return NextResponse.json({ projects: withRuns });
 }
 

@@ -167,6 +167,9 @@ export function PromptHealthBody({
   const [examples, setExamples] = useState<
     Record<string, string[] | "loading">
   >({});
+  // The prompt whose refield is in flight: its buttons stay disabled until
+  // the request and the refresh behind it are done (no double refield).
+  const [refielding, setRefielding] = useState<string | null>(null);
   // Whether the check ran on this wave - read from the server, never assumed
   // from the run's status (a coded wave can sit at "collected", and a
   // complete wave from before 2026-11-11 was never checked on its codes).
@@ -219,19 +222,28 @@ export function PromptHealthBody({
           <span className="text-ink-2 flex-1">“{alt}”</span>
           <button
             type="button"
+            disabled={refielding !== null}
             onClick={async () => {
-              await fetch(`/api/projects/${id}/prompts`, {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({
-                  action: "replace",
-                  promptId: p.id,
-                  text: alt,
-                }),
-              });
-              refresh();
+              if (refielding !== null) return;
+              setRefielding(p.id);
+              try {
+                await fetch(`/api/projects/${id}/prompts`, {
+                  method: "POST",
+                  headers: { "Content-Type": "application/json" },
+                  body: JSON.stringify({
+                    action: "replace",
+                    promptId: p.id,
+                    text: alt,
+                  }),
+                });
+                await refresh();
+              } catch {
+                // a failed request leaves the list as it was
+              } finally {
+                setRefielding(null);
+              }
             }}
-            className="shrink-0 font-medium text-primary hover:opacity-80"
+            className="shrink-0 font-medium text-primary hover:opacity-80 disabled:opacity-50"
           >
             Refield with this →
           </button>

@@ -2,13 +2,13 @@
 
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
+import dynamic from "next/dynamic";
 import TrendChart from "./trend_chart";
 import RunResults from "./run_results";
 import { DictionaryOpenerContext } from "./dict_opener";
 import TaxonomyReview from "./taxonomy_review";
 import IdentifyTab, { type Suggestion } from "./identify_tab";
 import ParentsTab from "./parents_tab";
-import SitesTab from "./sites_tab";
 import {
   EnginePicker,
   type EngineOption,
@@ -26,9 +26,17 @@ import type {
   RunSchedule,
 } from "@/lib/types";
 import { InlineSpinner } from "../../components/spinner";
-import { PromptHealthBody } from "./prompt_health";
-import RunHistory from "./run_history";
 import WordingReview, { WordingReviewBanner, useReviewDeferred } from "./wording_review";
+
+// Modal bodies load on demand (next/dynamic): none of them is on the first
+// screen, and each is mounted only while its modal is open.
+const modalLoading = () => <p className="text-[13px] text-ink-3">Loading...</p>;
+const SitesTab = dynamic(() => import("./sites_tab"), { loading: modalLoading });
+const RunHistory = dynamic(() => import("./run_history"), { loading: modalLoading });
+const PromptHealthBody = dynamic(
+  () => import("./prompt_health").then((m) => m.PromptHealthBody),
+  { loading: modalLoading }
+);
 
 export interface Detail {
   /** True when the signed-in user is staff — gates hidden switches. */
@@ -154,7 +162,7 @@ export default function ProjectDashboard({
   // decision before the analysis lands, unless the user deferred it.
   const [reviewOpen, setReviewOpen] = useState(initialDetail.wordingReview?.open ?? 0);
   const [reviewLater, setReviewLater] = useReviewDeferred(id);
-  const refresh = useCallback(async () => {
+  const reload = useCallback(async (withProgress: boolean) => {
     // ONE roundtrip renders the whole page: the dictionary rides with
     // the detail, and the follow-ups (run progress, trend) fetch in
     // PARALLEL after it - the old serial chain of separate requests,
@@ -172,7 +180,7 @@ export default function ProjectDashboard({
       (r) => r.status === "pending" || r.status === "running" || r.status === "collected"
     );
     const followUps: Promise<void>[] = [];
-    if (active) {
+    if (active && withProgress) {
       followUps.push(
         fetch(`/api/runs/${active.id}`).then(async (pr) => {
           if (!pr.ok) return;
@@ -188,7 +196,7 @@ export default function ProjectDashboard({
           });
         })
       );
-    } else {
+    } else if (!active) {
       setProgress(null);
     }
     // The trend still computes from the legacy metrics path (mentions),
@@ -206,6 +214,7 @@ export default function ProjectDashboard({
     }
     await Promise.all(followUps);
   }, [id]);
+  const refresh = useCallback(() => reload(true), [reload]);
   const reviewResolved = useCallback(() => {
     setReviewOpen(0);
     void refresh();
@@ -256,26 +265,39 @@ export default function ProjectDashboard({
           }
         : d
     );
-    await fetch(`/api/projects/${id}`, {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(flags),
-    });
-    setDictVersion((v) => v + 1);
+    if (await patchProject(flags)) setDictVersion((v) => v + 1);
   }
 
   async function setSchedule(schedule: RunSchedule) {
     setDetail((d) => (d ? { ...d, project: { ...d.project, schedule } } : d));
-    await fetch(`/api/projects/${id}`, {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ schedule }),
-    });
+    await patchProject({ schedule });
   }
 
+  // The optimistic settings writes: on a refused or failed PATCH the page
+  // reloads server truth, so the flipped control snaps back.
+  async function patchProject(body: Record<string, unknown>): Promise<boolean> {
+    let ok = false;
+    try {
+      const res = await fetch(`/api/projects/${id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      ok = res.ok;
+    } catch {
+      ok = false;
+    }
+    if (!ok) await refresh();
+    return ok;
+  }
+
+  // The mount revalidation (a back navigation can serve the page from the
+  // router cache) skips the run-progress follow-up: the poll effect below
+  // ticks once on mount for the same run, and re-ticks on its own if the
+  // fresh detail names a different active run.
   useEffect(() => {
-    refresh();
-  }, [refresh]);
+    void reload(false);
+  }, [reload]);
 
   // Engine roster: which assistants this deployment can actually reach.
   useEffect(() => {
@@ -875,17 +897,19 @@ export default function ProjectDashboard({
                     ? [...(project.engine_set ?? []), engId]
                     : (project.engine_set ?? []).filter((m) => m !== engId);
                   if (next.length === 0) return;
+                  const before = project.engine_set ?? [];
                   setDetail((d) =>
                     d
                       ? { ...d, project: { ...d.project, engine_set: next } }
                       : d
                   );
                   setChosenEngines(next);
-                  await fetch(`/api/projects/${id}`, {
-                    method: "PATCH",
-                    headers: { "Content-Type": "application/json" },
-                    body: JSON.stringify({ engines: next }),
-                  });
+                  // A refused write reloads the detail (patchProject); the
+                  // run picker's choice is put back by hand, since a reload
+                  // keeps a non-empty chosen list as it is.
+                  if (!(await patchProject({ engines: next }))) {
+                    setChosenEngines(before);
+                  }
                 }}
               />
             </div>

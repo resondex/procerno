@@ -1,8 +1,8 @@
 import { cookies } from "next/headers";
 import { redirect } from "next/navigation";
-import { NextResponse } from "next/server";
-import { getAuth, isShareContext, isStaff, requireProject } from "@/lib/auth";
+import { canWrite, getAuth, isShareContext, projectAccess } from "@/lib/auth";
 import { store } from "@/lib/store";
+import { detailProjectRow } from "@/lib/project_list";
 import { planNextRun } from "@/lib/engine/surfaces";
 import { firstWaveReview } from "@/lib/engine/wording_review";
 import ProjectDashboard, { type Detail } from "./dashboard";
@@ -25,21 +25,25 @@ export default async function ProjectPage({
   const sp = await searchParams;
   const auth = await getAuth();
   if (!auth) redirect("/login");
-  const project = await requireProject(id, auth);
-  if (project instanceof NextResponse) redirect("/app");
+  // One project load and one access check serve both the read gate and
+  // the write gate below (requireProject twice read the row twice).
+  const loaded = await store.getProject(id);
+  const access = loaded ? await projectAccess(loaded, auth) : null;
+  if (!loaded || !access) redirect("/app");
+  const project = loaded;
+  // projectAccess returns "staff" exactly when isStaff(auth) holds.
+  const staff = access === "staff";
   // The first-wave wording review (2026-11-11): only a member who can act
   // on it (write access, never a share link) is shown the warning.
   const reviewFor = async (): Promise<{ open: number } | null> => {
     if (isShareContext(auth)) return null;
-    const writable = await requireProject(id, auth, { write: true });
-    if (writable instanceof NextResponse) return null;
+    if (!canWrite(access)) return null;
     const r = await firstWaveReview(project).catch(() => null);
     return r ? { open: r.flags.length } : null;
   };
-  const [prompts, runs, staff, dictionary, intents, wordingReview] = await Promise.all([
+  const [prompts, runs, dictionary, intents, wordingReview] = await Promise.all([
     store.listPrompts(id),
     store.listRuns(id),
-    isStaff(auth),
     store.getDictionary(id),
     store.listIntents(id),
     reviewFor(),
@@ -64,7 +68,7 @@ export default async function ProjectPage({
   // client-side types hold across both load paths.
   const initialDetail = JSON.parse(
     JSON.stringify({
-      project,
+      project: detailProjectRow(project),
       prompts,
       runs,
       staff,

@@ -4,6 +4,7 @@ import { getAuth, isStaff, requireProject } from "@/lib/auth";
 import { store } from "@/lib/store";
 import { ENGINES } from "@/lib/engine/providers";
 import { buildEditSetupDraft } from "@/lib/server/edit_setup";
+import { listProjectRow } from "@/lib/project_list";
 import AppHome from "./home";
 
 /**
@@ -32,13 +33,14 @@ export default async function AppHomePage({
       if (draft) editSetup = { id: sp.editSetup, draft };
     }
   }
-  const staff = auth.userId !== null && (await isStaff(auth));
+  // The staff check and the memberships read are independent - one wait.
+  const [staff, memberships] = await Promise.all([
+    auth.userId !== null ? isStaff(auth) : Promise.resolve(false),
+    auth.email ? store.listMembershipsForEmail(auth.email) : Promise.resolve([]),
+  ]);
   let projects = staff
     ? await store.listProjects()
     : await store.listProjects(auth.userId ?? undefined);
-  const memberships = auth.email
-    ? await store.listMembershipsForEmail(auth.email)
-    : [];
   if (!staff && memberships.length > 0) {
     const orgProjects = await store.listProjectsByOrgIds(
       memberships.map((m) => m.org_id)
@@ -52,7 +54,7 @@ export default async function AppHomePage({
     store.latestRuns(projects.map((p) => p.id)),
     store.listSetupDraftMeta(auth.userId),
   ]);
-  const withRuns = projects.map((p) => ({ ...p, latestRun: latest[p.id] ?? null }));
+  const withRuns = projects.map((p) => ({ ...listProjectRow(p), latestRun: latest[p.id] ?? null }));
   const isAdmin = staff || memberships.some((m) => m.role === "admin");
   const engines = ENGINES.map((e) => ({
     id: e.id,

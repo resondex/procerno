@@ -174,14 +174,30 @@ export const entrySettings = (e: LibEntry): PivotSettings => ({
   where: null,
 });
 
+/** Per payload, per question group: does any answer carry source ties? The
+ * payload is never changed once loaded, so the answer is kept for it (the
+ * whole fact table was decoded again for every entry that asks). */
+const tiesByPool = new WeakMap<WorkbenchView, Map<string | undefined, boolean>>();
+function poolHasTies(data: WorkbenchView, pool: string | undefined): boolean {
+  let byPool = tiesByPool.get(data);
+  if (!byPool) {
+    byPool = new Map();
+    tiesByPool.set(data, byPool);
+  }
+  const known = byPool.get(pool);
+  if (known !== undefined) return known;
+  const facts = decodeFacts(data);
+  const any = facts.some((f, i) => data.prompts[data.facts[i][R.prompt]].pool === pool && !!f.ties && f.ties.style !== "none");
+  byPool.set(pool, any);
+  return any;
+}
+
 /** Does this payload carry the entry exactly as defined? */
 export function entryAvailable(e: LibEntry, data: WorkbenchView | null): boolean {
   if (e.kind !== "pivot") return true;
   if (!data?.facts) return false;
   if (e.needsTies) {
-    const facts = decodeFacts(data);
-    const any = facts.some((f, i) => data.prompts[data.facts[i][R.prompt]].pool === e.pool && !!f.ties && f.ties.style !== "none");
-    if (!any) return false;
+    if (!poolHasTies(data, e.pool)) return false;
   }
   const s = entrySettings(e);
   const r = resolveSettings(s, data);

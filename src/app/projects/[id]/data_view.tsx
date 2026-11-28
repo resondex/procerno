@@ -216,8 +216,17 @@ export default function DataPage({
   const prevData = prevId && prevView?.id === prevId ? prevView.view : undefined;
 
   // ---- which entries show, and what is shown ----
-  const available = useCallback((e: LibEntry) => e.kind !== "pivot" || (wb.loaded && entryAvailable(e, wb.view)), [wb]);
-  const firstPivot = useMemo(() => LIBRARY.find((e) => e.kind === "pivot" && wb.loaded && entryAvailable(e, wb.view)) ?? null, [wb]);
+  // Which library entries this payload carries, worked out once per payload
+  // (it was re-checked for every entry on every render).
+  const availableIds = useMemo(
+    () => new Set(LIBRARY.filter((e) => e.kind !== "pivot" || (wb.loaded && entryAvailable(e, wb.view))).map((e) => e.id)),
+    [wb]
+  );
+  const available = useCallback(
+    (e: LibEntry) => (LIB_BY_ID.get(e.id) === e ? availableIds.has(e.id) : e.kind !== "pivot" || (wb.loaded && entryAvailable(e, wb.view))),
+    [availableIds, wb]
+  );
+  const firstPivot = useMemo(() => LIBRARY.find((e) => e.kind === "pivot" && availableIds.has(e.id)) ?? null, [availableIds]);
   const fallbackEntry = (): LibEntry => {
     const d = LIB_BY_ID.get(DEFAULT_ID)!;
     if (available(d)) return d;
@@ -233,7 +242,14 @@ export default function DataPage({
     const use = ok ? e : fallbackEntry();
     shown = { id: use.id, kind: use.kind, entry: use };
   }
-  const shownSettings: PivotSettings = shown.id === sel || shown.id === OWN_ID || shown.id === SEARCH_ID ? settings : entrySettings(shown.entry!);
+  // Kept as one object while nothing it reads changes, so what reads it does
+  // not recompute on every render (entrySettings builds a new object).
+  const shownId = shown.id;
+  const shownEntry = shown.entry;
+  const shownSettings: PivotSettings = useMemo(
+    () => (shownId === sel || shownId === OWN_ID || shownId === SEARCH_ID ? settings : entrySettings(shownEntry!)),
+    [shownId, sel, settings, shownEntry]
+  );
   const [seen, setSeen] = useState<Set<LibKind>>(() => new Set([shown.kind]));
   if (!seen.has(shown.kind)) setSeen(new Set(seen).add(shown.kind));
 

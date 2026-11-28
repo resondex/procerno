@@ -26,21 +26,26 @@ export async function GET(
   const { id } = await params;
   const loaded = await requireRun(id, auth);
   if (loaded instanceof NextResponse) return loaded;
-  const view = await computeWorkbenchCached(loaded.run, loaded.project, viewRequestParams(req));
-  let prev: string | null = null;
   const source = loaded.project.codes_source;
+  // The run list loads beside the view (independent reads), and the older
+  // runs' code counts load together; the first one with codes still wins.
+  const [view, runs] = await Promise.all([
+    computeWorkbenchCached(loaded.run, loaded.project, viewRequestParams(req)),
+    source ? store.listRuns(loaded.project.id) : Promise.resolve([]),
+  ]);
+  let prev: string | null = null;
   if (view && source) {
     // listRuns is newest first: the runs after this one are older.
-    const runs = await store.listRuns(loaded.project.id);
     const at = runs.findIndex((r) => r.id === loaded.run.id);
     if (at >= 0) {
-      for (const r of runs.slice(at + 1, at + 1 + PREV_LOOKBACK)) {
-        if (r.status === "failed") continue;
-        if ((await store.countAnswerCodes(r.id, source)) > 0) {
-          prev = r.id;
-          break;
-        }
-      }
+      const candidates = runs
+        .slice(at + 1, at + 1 + PREV_LOOKBACK)
+        .filter((r) => r.status !== "failed");
+      const counts = await Promise.all(
+        candidates.map((r) => store.countAnswerCodes(r.id, source))
+      );
+      const hit = counts.findIndex((n) => n > 0);
+      if (hit >= 0) prev = candidates[hit].id;
     }
   }
   return NextResponse.json({ view, prev });

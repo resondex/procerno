@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { z } from "zod";
 import { store } from "@/lib/store";
 import { planNextRun } from "@/lib/engine/surfaces";
+import { detailProjectRow } from "@/lib/project_list";
 import {
   isStaff,
   getPlanFor,
@@ -49,7 +50,7 @@ export async function GET(
   // Drives whether staff-only switches are rendered at all. The PATCH route
   // enforces the same check, so a hidden control is a courtesy, not the gate.
   return NextResponse.json({
-    project,
+    project: detailProjectRow(project),
     prompts,
     runs,
     staff,

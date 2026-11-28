@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
+import dynamic from "next/dynamic";
 import type { BrandStats, Project, RunMetrics } from "@/lib/types";
 import type { InsightsBundle } from "@/lib/engine/insights";
 import {
@@ -8,16 +9,24 @@ import {
   QuestionsView,
   type WorkbenchTab,
 } from "./views";
-import Workbench, { type WbPreset } from "./workbench";
+import type { WbPreset } from "./workbench";
 import { SortTable } from "./table";
+import { T } from "./type_scale";
 import AnswerText from "./answer_text";
 import HumanCodingPanel from "./human_coding_panel";
 import AnalysisHub, { type HubGo, type PanelReq } from "./analysis_views";
 import type { PanelView } from "./analysis_panel";
 import type { AnalysisMapView } from "@/lib/engine/analysis_types";
-import BriefSection from "./brief_view";
-import DataPage, { type DataRequest, type DataTab } from "./data_view";
+import type { DataRequest, DataTab } from "./data_view";
 import { EngineSetContext, MODE_LABEL, TIER_LABEL, type EngineRow } from "./view_parts";
+
+// Pages the first screen never shows load on demand (next/dynamic): the
+// Data page and the Brief mount only once visited, the legacy Workbench only
+// on legacy trackers when its tab is picked.
+const pageLoading = () => <div className={`card px-5 py-4 ${T.sec}`}>Loading...</div>;
+const DataPage = dynamic(() => import("./data_view"), { loading: pageLoading });
+const BriefSection = dynamic(() => import("./brief_view"), { loading: pageLoading });
+const Workbench = dynamic(() => import("./workbench"), { loading: pageLoading });
 
 const pct = (x: number) =>
   x > 0 && x < 0.005 ? "<1%" : `${Math.round(x * 100)}%`;
@@ -110,6 +119,16 @@ function CodesResults({
   // The assistant set rides every section's key: a new set remounts
   // (refetches) the mounted pages, the same way a refresh does.
   const k = (name: string) => `${name}:${runId}:${refreshToken}:${panel.engines?.join(",") ?? "all"}`;
+  // When what the pages key on changes, the hidden pages are let go and load
+  // again when next shown (keeping them mounted made every hidden page
+  // remount and refetch at once). Adjusted during render, React's
+  // derive-from-props pattern.
+  const keyNow = k("");
+  const [keySeen, setKeySeen] = useState(keyNow);
+  if (keySeen !== keyNow) {
+    setKeySeen(keyNow);
+    setVisited(new Set<CodesPage>(["overview", page]));
+  }
   const nav = (id: CodesPage, label: string, quiet = false) => (
     <button
       key={id}
@@ -156,6 +175,10 @@ function CodesResults({
         )}
       </div>
 
+      {!panel.ready ? (
+        // The hub's own loading line, until the set the pages read under is final.
+        page === "overview" || page === "map" ? <div className={`card px-5 py-4 ${T.sec}`}>Reading the coded answers...</div> : null
+      ) : (
       <EngineSetContext.Provider value={panel.engines}>
         <AnalysisHub
           key={k("analysis")}
@@ -206,6 +229,7 @@ function CodesResults({
           </div>
         )}
       </EngineSetContext.Provider>
+      )}
 
       <p className="text-[12px] text-ink-3">
         Export:{" "}
@@ -234,10 +258,13 @@ interface Panel {
   name: string;
   core: CoreEngine[] | null;
   presets: Preset[];
+  /** The set is final (see usePanel): the pages may mount and fetch. */
+  ready: boolean;
   set: (ids: string[] | null) => void;
 }
 
 const PANEL_EVENT = "procerno-panel";
+const subscribeNever = () => () => {};
 const panelKey = (scope: string) => `procerno_panel:${scope}`;
 const isShare = () => typeof window !== "undefined" && window.location.pathname.startsWith("/share/");
 // Where the set lives when storage is blocked (private windows).
@@ -301,7 +328,12 @@ function presetsOf(core: CoreEngine[]): Preset[] {
 function usePanel(runId: string, projectId?: string): Panel {
   const scope = projectId ?? runId;
   const saved = useSyncExternalStore(subscribePanel, () => readPanel(scope), () => null);
+  // False on the server render and during hydration (the saved set is not
+  // readable there), true from the first client render after it.
+  const hydrated = useSyncExternalStore(subscribeNever, () => true, () => false);
   const [core, setCore] = useState<CoreEngine[] | null>(null);
+  // The core list has answered (or failed): a saved set can now be narrowed.
+  const [coreDone, setCoreDone] = useState(false);
   useEffect(() => {
     let live = true;
     // The unfiltered brand summary lists the core engines (a cached read the
@@ -312,7 +344,10 @@ function usePanel(runId: string, projectId?: string): Panel {
         const list = d?.view?.core as CoreEngine[] | undefined;
         if (live && Array.isArray(list)) setCore(list);
       })
-      .catch(() => {});
+      .catch(() => {})
+      .finally(() => {
+        if (live) setCoreDone(true);
+      });
     return () => {
       live = false;
     };
@@ -330,7 +365,11 @@ function usePanel(runId: string, projectId?: string): Panel {
   }, [saved, core]);
   const key = engines?.join(",");
   const name = engines ? presets.find((p) => p.ids.join(",") === key)?.name ?? "Custom" : "All assistants";
-  return { engines, name, core, presets, set: (ids) => writePanel(scope, ids) };
+  // The pages mount once the set they read under is final: after hydration,
+  // and - with a saved set - once the core list has narrowed it. Mounting
+  // earlier loaded every page under the default set, then again filtered.
+  const ready = hydrated && (saved === null || coreDone);
+  return { engines, name, core, presets, ready, set: (ids) => writePanel(scope, ids) };
 }
 
 function PanelControl({ panel }: { panel: Panel }) {

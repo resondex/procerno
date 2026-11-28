@@ -1,3 +1,4 @@
+import { cache } from "react";
 import { cookies } from "next/headers";
 import { NextResponse } from "next/server";
 import { createServerClient } from "@supabase/ssr";
@@ -72,8 +73,13 @@ export function cacheSource(auth: { userId: string | null; email: string | null 
   return auth.email === "demo" ? "demo" : "anon";
 }
 
-/** Current auth context, or null when auth is on and nobody is signed in. */
-export async function getAuth(): Promise<AuthContext | null> {
+/** Current auth context, or null when auth is on and nobody is signed in.
+ * Wrapped in React cache(): the layout, the page and any helper in one
+ * request share one sign-in read. The scope is a single request - nothing
+ * carries between requests. Middleware does not call this. */
+export const getAuth = cache(readAuth);
+
+async function readAuth(): Promise<AuthContext | null> {
   if (!authEnabled()) return { userId: null, email: null };
   const supabase = await createSupabaseServer();
   const {

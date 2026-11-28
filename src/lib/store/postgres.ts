@@ -1745,6 +1745,15 @@ export const pgStore: Store = {
     ) as ResponseStatsRow[];
   },
 
+  async listResponseMetaByIds(runId: string, ids: string[]) {
+    if (ids.length === 0) return [];
+    const sql = await db();
+    const rows = await sql`SELECT ${sql(RESPONSE_META_COLUMNS)}
+      FROM responses WHERE run_id = ${runId} AND id IN ${sql(ids)}
+      AND prompt_id NOT IN (SELECT id FROM prompts WHERE staged = 1 OR replaced_by IS NOT NULL) ORDER BY seq`;
+    return rows.map((r) => responseMeta(r));
+  },
+
   async listMentionsForRun(runId) {
     const sql = await db();
     const rows = await sql`SELECT m.* FROM mentions m

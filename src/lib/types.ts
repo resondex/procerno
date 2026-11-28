@@ -1225,6 +1225,10 @@ export interface Store {
     runId: string,
     opts: { textStats: true }
   ): Promise<ResponseStatsRow[]>;
+  /** listResponseMeta narrowed to the given ids within one run (same
+   * hidden-prompt filter): an id from another run, or a hidden answer, is
+   * simply absent. For routes that check a few ids belong to a run. */
+  listResponseMetaByIds(runId: string, ids: string[]): Promise<ResponseMetaRow[]>;
   listMentionsForRun(runId: string): Promise<MentionRow[]>;
   /** Insert or replace codes keyed by (response_id, source). */
   upsertAnswerCodes(rows: AnswerCodes[]): Promise<void>;

@@ -1993,6 +1993,14 @@ export const sqliteStore: Store = {
     ) as ResponseStatsRow[];
   },
 
+  async listResponseMetaByIds(runId: string, ids: string[]) {
+    if (ids.length === 0) return [];
+    // Local file: the run's meta rows (hidden prompts already left out),
+    // narrowed to the ids - same rows the postgres query returns.
+    const want = new Set(ids);
+    return (await this.listResponseMeta(runId)).filter((r) => want.has(r.id));
+  },
+
   async listMentionsForRun(runId) {
     return getDb()
       .prepare(

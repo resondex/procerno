@@ -23,7 +23,11 @@ export default async function SharePage({
       </main>
     );
   }
-  const project = await store.getProject(link.projectId);
+  // The project row and its runs are independent reads - one wait.
+  const [project, runs] = await Promise.all([
+    store.getProject(link.projectId),
+    store.listRuns(link.projectId),
+  ]);
   if (!project) {
     return (
       <main className="mx-auto max-w-6xl px-6 py-16">
@@ -32,7 +36,6 @@ export default async function SharePage({
       </main>
     );
   }
-  const runs = await store.listRuns(project.id);
   // answer_codes era: a collected run whose answers carry codes is a
   // shareable result even while finalize is held - same rule as the
   // owner's dashboard.
