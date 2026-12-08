@@ -10,6 +10,10 @@ import { T } from "./type_scale";
 import { C_AWAY, C_USUAL, C_YOU } from "./panel_parts";
 import { CompanyBoard } from "./company_board";
 import { MatchupDropNote, MatchupMove, MatchupProvider, useMatchupQueued } from "./matchup_action";
+import { useProduct } from "./product_context";
+
+/** The Overview findings that read reason codes (summary_insights.ts, kind "argument"). */
+const ARGUMENT_FINDINGS = new Set(["argument", "taught_vs_winning", "neutralized_differentiator", "argument_flip"]);
 import {
   BodiesProvider,
   catPhrase,
@@ -313,6 +317,7 @@ function Overview({
 }) {
   const show = useShowExamples();
   const engineSet = useEngineSet();
+  const product = useProduct();
   // By brand or by parent company. The switch only shows once the company
   // view reports that some brand on the board has a parent.
   const [byCompany, setByCompany] = useState(false);
@@ -327,7 +332,9 @@ function Overview({
   const playbook = Object.values(map.positions).filter((p) => mine.has(p.cellId));
   // am62: the opening funnel paragraph restates the header's numbers (named, share of picks, the commit rate) and
   // adds a second pick number, so it is not a card here - left out by its key, not its place in the list.
-  const tensions = map.tensions.filter((t) => t.key !== "known_vs_picked");
+  // A Sample category shows no reason codes: the argument findings are left out by key (the views already empty
+  // their inputs server-side, so none fires; this keeps any that did off the page).
+  const tensions = map.tensions.filter((t) => t.key !== "known_vs_picked" && (product.reasons || !ARGUMENT_FINDINGS.has(t.key)));
   // Every finding that makes the list is shown (owner, 2026-11-16: no "More findings" / "Show fewer").
   const shownTensions = tensions;
   const barsOpen = !!show && tensions.some((t) => (t.viz ?? []).some((r) => (r.refs?.length ?? 0) > 0));
@@ -471,7 +478,7 @@ function Overview({
       )}
 
       <section className={sec}>
-        <h2 className={`${T.h2} mb-1`}>What matters this wave</h2>
+        <h2 className={`${T.h2} mb-1`}>{product.oneShot ? "What matters" : "What matters this wave"}</h2>
         <p className={`${T.sec} mb-4 max-w-[70ch]`}>
           Each finding comes with its move.{ctx.editable ? " Add one to your playbook and it is marked on the Map." : ""}{barsOpen ? " Click a bar to see the answers." : ""}
         </p>
@@ -1103,6 +1110,8 @@ function rivalLine(named: number, share: number, top: boolean, h2h: "it" | "you"
 
 function RivalCard({ d, ctx, top }: { d: Dossier; ctx: PanelCtx; top: boolean }) {
   const queued = useMatchupQueued(d.key);
+  // "It wins on X" reads reason codes; a Sample category is collected once (no "never asked" nudge).
+  const { reasons, oneShot } = useProduct();
   const pct = (x?: string) => parseFloat((x ?? "0").replace(/[^0-9.]/g, "")) || 0;
   const share = d.tiles[1]?.value;
   const up = d.args.find((a) => a.value > 0);
@@ -1158,13 +1167,13 @@ function RivalCard({ d, ctx, top }: { d: Dossier; ctx: PanelCtx; top: boolean })
           )}
         </span>
       </span>
-      {!rec && !queued && d.h2h.kind === "missing" && d.h2h.alert && (
+      {!oneShot && !rec && !queued && d.h2h.kind === "missing" && d.h2h.alert && (
         <span className={`${T.cap} border-l-[3px] pl-2 text-ink`} style={{ borderColor: "var(--pa-contested)" }}>
           It takes picks from you, and you have never asked the AI to compare the two.
         </span>
       )}
       <MatchupDropNote rivalKey={d.key} name={d.name} />
-      {(up || down) && (
+      {reasons && (up || down) && (
         <span className={`${T.sec} text-ink-3`}>
           {up && <>It wins on {up.label}.</>}
           {up && down && " "}

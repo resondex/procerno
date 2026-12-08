@@ -14,6 +14,7 @@ import {
   type EngineOption,
 } from "@/app/components/engine_picker";
 import { matchKey } from "@/lib/brand_key";
+import { appMayCollect, isSampleProject, showsReasonCodes } from "@/lib/product_kind";
 import { ignoreSurfaces } from "@/lib/ignore_rules";
 import type { NextRunPlan } from "@/lib/engine/surfaces";
 import type {
@@ -27,6 +28,7 @@ import type {
 } from "@/lib/types";
 import { InlineSpinner } from "../../components/spinner";
 import WordingReview, { WordingReviewBanner, useReviewDeferred } from "./wording_review";
+import SampleQuestions from "./sample_questions";
 
 // Modal bodies load on demand (next/dynamic): none of them is on the first
 // screen, and each is mounted only while its modal is open.
@@ -91,6 +93,7 @@ export default function ProjectDashboard({
   initialRunId,
   initialGateStep = null,
   starting = false,
+  sample = null,
 }: {
   id: string;
   /** Server-loaded: the page arrives WITH its data - no skeleton, no
@@ -104,6 +107,8 @@ export default function ProjectDashboard({
    * being launched in the background, so show "Setting up" until it
    * appears instead of an idle tracker. */
   starting?: boolean;
+  /** A Sample category (2026-12-07): its Sample (the back link) and its buyer (the questions preview). */
+  sample?: { id: string; name: string; buyer: { label: string; description: string | null } | null } | null;
 }) {
   const [detail, setDetail] = useState<Detail | null>(initialDetail);
   const [progress, setProgress] = useState<Progress | null>(null);
@@ -111,7 +116,8 @@ export default function ProjectDashboard({
   const [dict, setDict] = useState<DictionaryEntry[]>(initialDetail.dictionary ?? []);
   const [engines, setEngines] = useState<EngineOption[]>([]);
   const [chosenEngines, setChosenEngines] = useState<string[]>(initialDetail.project.engine_set ?? []);
-  const [repeats, setRepeats] = useState(5);
+  // A Sample category is read once, each wording asked once (SAMPLE spec section 5); a tracker keeps 5.
+  const [repeats, setRepeats] = useState(() => (isSampleProject(initialDetail.project) ? 1 : 5));
   const [launching, setLaunching] = useState(false);
   const [runError, setRunError] = useState<string | null>(null);
   const [openModal, setOpenModal] = useState<OpenModal>(null);
@@ -495,6 +501,9 @@ export default function ProjectDashboard({
   // Nothing measured yet and nothing running: the empty state offers the first run.
   const needsFirstRun = completeRuns.length === 0 && !activeRun;
   const archived = Boolean(project.archived_at);
+  // A Sample category (SAMPLE spec sections 5-7): collected once - no schedule control, no "next collection"
+  // wording - and no codebook reasons on its pages.
+  const oneShot = isSampleProject(project);
 
   return (
     <div className="grid gap-8">
@@ -505,9 +514,15 @@ export default function ProjectDashboard({
       <div>
         {/* No prefetch: a prefetched /app payload is cached for minutes and
             shows pre-walk gate states after confirms - fetch fresh. */}
-        <Link href="/app" className="text-[13px] font-medium text-ink-3 hover:text-ink">
-          ← All trackers
-        </Link>
+        {sample ? (
+          <Link href={`/samples/${sample.id}`} className="text-[13px] font-medium text-ink-3 hover:text-ink">
+            ← {sample.name}
+          </Link>
+        ) : (
+          <Link href="/app" className="text-[13px] font-medium text-ink-3 hover:text-ink">
+            ← All trackers
+          </Link>
+        )}
         <div className="card mt-2">
           <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-3 px-5 py-4">
             <div className="min-w-0">
@@ -519,7 +534,12 @@ export default function ProjectDashboard({
             </span>
           </div>
           <div className="flex flex-wrap items-center gap-x-5 gap-y-2 border-t border-line px-5 py-2.5">
-            <TaskButton label="Schedule" bubble={null} disabled={initPhase || archived} onClick={() => setOpenModal("schedule")} />
+            {oneShot ? (
+              // No Collect control: a Sample category is collected by Procerno, by hand (appMayCollect).
+              null
+            ) : (
+              <TaskButton label="Schedule" bubble={null} disabled={initPhase || archived} onClick={() => setOpenModal("schedule")} />
+            )}
             {/* Measured-but-held counts as out of init for the standing tools:
                 the run is coded and the views render, so the dictionary (whose
                 edits re-resolve every view at read time), run history, settings
@@ -707,19 +727,32 @@ export default function ProjectDashboard({
               refreshToken={dictVersion}
               codes={codesEra}
               category={project.category}
+              product={{ reasons: showsReasonCodes(project), oneShot }}
             />
           </DictionaryOpenerContext.Provider>
         </>
       ) : (
         !activeRun && !launchingFirstRun && (
+          <>
           <div className="card grid justify-items-center gap-3 px-5 py-10 text-center text-sm text-ink-3">
-            Nothing is measured yet - results land here after the first run.
-            {needsFirstRun && !initPhase && !archived && (
+            {oneShot
+              ? "Nothing is measured yet - results land here once Procerno has collected this category."
+              : "Nothing is measured yet - results land here after the first run."}
+            {needsFirstRun && !initPhase && !archived && appMayCollect(project) && (
               <button type="button" onClick={() => setOpenModal("run")} className="btn-primary px-4 py-1.5 text-sm">
-                Start the first run
+                {oneShot ? "Collect this category" : "Start the first run"}
               </button>
             )}
           </div>
+          {oneShot && runs.length === 0 && (
+            <SampleQuestions
+              buyer={sample?.buyer ?? null}
+              intents={detail?.intents ?? []}
+              prompts={detail?.prompts ?? []}
+              engines={project.engine_set.length}
+            />
+          )}
+          </>
         )
       )}
 
@@ -737,10 +770,16 @@ export default function ProjectDashboard({
 
 
       {openModal === "run" && (
-        <Modal title="Run the battery" onClose={() => setOpenModal(null)}>
+        <Modal title={oneShot ? "Collect this category" : "Run the battery"} onClose={() => setOpenModal(null)}>
           <div className="grid gap-4">
             <div className="grid gap-2">
-              <span className="text-sm font-medium">Engines to measure</span>
+              <span className="text-sm font-medium">{oneShot ? "Assistants to ask" : "Engines to measure"}</span>
+              {oneShot ? (
+                <p className="text-[13px] text-ink-3 -mt-1">
+                  Pre-checked = the assistants chosen in setup. A sample category is collected once - its
+                  results come from this one collection.
+                </p>
+              ) : (
               <p className="text-[13px] text-ink-3 -mt-1">
                 Pre-checked = the tracker&apos;s core panel: headline numbers
                 and the trend always compute over it, and scheduled runs
@@ -748,6 +787,7 @@ export default function ProjectDashboard({
                 — shown in the by-engine table, kept out of the headline so
                 the trend stays comparable.
               </p>
+              )}
               <EnginePicker
                 options={engines}
                 selected={chosenEngines}
@@ -860,7 +900,7 @@ export default function ProjectDashboard({
         </Modal>
       )}
 
-      {openModal === "schedule" && (
+      {openModal === "schedule" && !oneShot && (
         <Modal title="Automatic runs" onClose={() => setOpenModal(null)}>
           <div className="grid gap-3">
             <label className="grid gap-1.5 text-sm font-medium max-w-48">
@@ -913,7 +953,7 @@ export default function ProjectDashboard({
                 }}
               />
             </div>
-            {!initPhase && !archived && (
+            {!initPhase && !archived && appMayCollect(project) && (
               <div className="border-t border-line pt-4">
                 <button type="button" onClick={() => setOpenModal("run")} className="text-[13px] font-medium text-primary hover:opacity-80">
                   Run one wave now
@@ -929,6 +969,7 @@ export default function ProjectDashboard({
           <RunHistory
             projectId={id}
             schedule={project.schedule}
+            oneShot={oneShot}
             shownRunId={resultsRun?.id ?? null}
             progress={progress ? { completed: progress.completed, total: progress.total } : null}
             canSchedule={!initPhase && !archived}

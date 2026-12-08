@@ -5,6 +5,7 @@ import type { ReactNode } from "react";
 import type { CellPanelPayload, PanelRival, PanelStep, PanelStepKey, Position, PositionPanel, RivalAcross, RivalAcrossStep, RivalStepDetail, PanelStepDetail, PanelTone } from "@/lib/engine/analysis_types";
 import { MoveBox, None, VCOLOR, VWORD, crumbCls, h2Cls, linkCls, notesOf, softLine, whyLines, type Ctx } from "./analysis_panel";
 import { MatchupDropNote } from "./matchup_action";
+import { useProduct } from "./product_context";
 import {
   Blk,
   BrandRows,
@@ -162,6 +163,8 @@ export function hasRivalPanel(p: Position | undefined, name: string): boolean {
 
 export function PositionPanelView({ p, pp, usualSteps, ctx, reveal }: { p: Position; pp: PositionPanel; usualSteps?: PanelStep[]; ctx: Ctx; /** Opened from a Brief number: only this part changes, for this open only. */ reveal?: PanelReveal }) {
   const [compOn, setCompOn] = useComp();
+  // Reason codes ("What the answer weighs") never show on a Sample category (product_context).
+  const { reasons } = useProduct();
   // am35: every panel opens on its default view (the switch off): you against
   // the average competitor where the steps carry competitor numbers, against
   // your usual on the verdict panels. The switch is the one remembered state.
@@ -230,7 +233,7 @@ export function PositionPanelView({ p, pp, usualSteps, ctx, reveal }: { p: Posit
         <BrandRows block={pp.competitors} onOpen={openIfRival} otherOpen={reveal?.fold === "other"} />
       ) : null,
     lines: lines && lines.length > 0 ? <LineRows lines={lines} /> : null,
-    weighs: weighs && weighs.columns.length > 0 ? <WeighsView w={weighs} /> : null,
+    weighs: reasons && weighs && weighs.columns.length > 0 ? <WeighsView w={weighs} /> : null,
     ends: pp.ends && pp.ends.columns.some((c) => c.rows.length > 0) ? <WeighsView w={pp.ends} /> : null,
     table: (() => {
       const t = comp ? pp.tableComp ?? pp.table : pp.table;
@@ -404,6 +407,7 @@ function RivalDetail({ d, name, onOpen, onOpenCell, initialAll }: { d: RivalStep
 }
 
 export function RivalInCell({ r, p, ctx }: { r: PanelRival; p: Position; ctx: Ctx }) {
+  const { reasons } = useProduct();
   const details = r.details ?? {};
   const [sel, setSel] = useState<PanelStepKey | undefined>(rivalInCellDefault(r));
   const d = sel && isFunnel(sel) ? details[sel] : undefined;
@@ -457,7 +461,7 @@ export function RivalInCell({ r, p, ctx }: { r: PanelRival; p: Position; ctx: Ct
       {d && <RivalDetail d={d} name={r.name} />}
       {r.conditions && <CondColumns cond={r.conditions} comp={false} />}
       <LineRows lines={r.lines} />
-      {r.weighs && <WeighsView w={r.weighs} />}
+      {reasons && r.weighs && <WeighsView w={r.weighs} />}
       {r.byCell && r.byCell.length > 0 && (
         <Blk title={r.byCellTitle}>
           <table className={`w-full ${T.body}`}>

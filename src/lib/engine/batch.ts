@@ -2,8 +2,9 @@ import OpenAI, { toFile } from "openai";
 import { store } from "../store";
 import { logCost, tagCosts } from "../cost_log";
 import type { RunBatch } from "../types";
-import { SEARCH_CAP, anthropicClient, getEngine, openaiClient } from "./providers";
-import { loadRunPrompts } from "./surfaces";
+import { anthropicClient, getEngine, openaiClient } from "./providers";
+import { loadRunPrompts, promptRepeats } from "./surfaces";
+import { anthropicWebSearchTool, openaiSearchBody, searchQueriesFromAnthropic, searchQueriesFromResponses } from "./search_requests";
 import {
   type BilledUsage,
   fromAnthropicUsage,
@@ -100,11 +101,12 @@ interface BatchTask {
 }
 
 /** Pending batchable tasks: the run's full grid minus stored responses. */
-async function pendingTasks(runId: string): Promise<BatchTask[]> {
+/** Exported for the zero-spend check (scripts/sample_scan_test.mts); reads only the store. */
+export async function pendingTasks(runId: string): Promise<{ tasks: BatchTask[]; searchCap: number | null }> {
   const run = await store.getRun(runId);
-  if (!run) return [];
+  if (!run) return { tasks: [], searchCap: null };
   const project = await store.getProject(run.project_id);
-  if (!project) return [];
+  if (!project) return { tasks: [], searchCap: null };
   const prompts = await loadRunPrompts(run);
   const done = new Set(
     (await store.listResponseMeta(runId)).map((r) => `${r.prompt_id}:${r.repeat_idx}:${r.model}`),
@@ -119,7 +121,8 @@ async function pendingTasks(runId: string): Promise<BatchTask[]> {
   const engines = run.models.filter(batchableEngine);
   const tasks: BatchTask[] = [];
   for (const p of prompts) {
-    for (let r = 0; r < run.repeats; r++) {
+    // A prompt's own repeat count (a Scan's short terms) when set, else the run's.
+    for (let r = 0; r < promptRepeats(p, run); r++) {
       for (const engine of engines) {
         if (!done.has(`${p.id}:${r}:${engine}`)) {
           tasks.push({ promptId: p.id, repeatIdx: r, engine, text: p.text });
@@ -127,13 +130,33 @@ async function pendingTasks(runId: string): Promise<BatchTask[]> {
       }
     }
   }
-  return tasks;
+  return { tasks, searchCap: run.search_cap ?? null };
+}
+
+/** The Anthropic batch request params for one task (exported for the zero-spend check). At the default cap the
+ * object is byte-identical to the one this path always built. */
+export function anthropicBatchParams(e: { id: string; apiModel?: string; mode: string }, text: string, searchCap: number | null) {
+  return {
+    model: e.apiModel ?? e.id,
+    // Mirrors the live path's cap (see completeWithEngine): 4096
+    // truncated 18/1,040 Anthropic answers on the jira battery.
+    max_tokens: 8192,
+    messages: [{ role: "user" as const, content: text }],
+    ...(e.mode === "search" ? { tools: [anthropicWebSearchTool(searchCap)] } : {}),
+  };
+}
+
+/** The OpenAI batch line body for one task (exported for the zero-spend check). */
+export function openaiBatchBody(model: string, endpoint: "/v1/responses" | "/v1/chat/completions", text: string, searchCap: number | null) {
+  return endpoint === "/v1/responses"
+    ? openaiSearchBody(model, text, searchCap)
+    : { model, messages: [{ role: "user", content: text }] };
 }
 
 /** Submit every batchable task to its vendor; one provider batch per
  * (vendor, endpoint) group. Returns the number of batches submitted. */
 export async function submitRunBatches(runId: string): Promise<number> {
-  const tasks = await pendingTasks(runId);
+  const { tasks, searchCap } = await pendingTasks(runId);
   if (tasks.length === 0) return 0;
 
   const groups: Record<string, BatchTask[]> = {};
@@ -171,24 +194,7 @@ export async function submitRunBatches(runId: string): Promise<number> {
             const e = getEngine(t.engine)!;
             return {
               custom_id: `i${i}`,
-              params: {
-                model: e.apiModel ?? e.id,
-                // Mirrors the live path's cap (see completeWithEngine): 4096
-                // truncated 18/1,040 Anthropic answers on the jira battery.
-                max_tokens: 8192,
-                messages: [{ role: "user" as const, content: t.text }],
-                ...(e.mode === "search"
-                  ? {
-                      tools: [
-                        {
-                          type: "web_search_20250305" as const,
-                          name: "web_search" as const,
-                          max_uses: SEARCH_CAP,
-                        },
-                      ],
-                    }
-                  : {}),
-              },
+              params: anthropicBatchParams(e, t.text, searchCap),
             };
           }),
         });
@@ -234,15 +240,7 @@ export async function submitRunBatches(runId: string): Promise<number> {
           .map((t, i) => {
             const e = getEngine(t.engine)!;
             const model = e.apiModel ?? e.id;
-            const body =
-              endpoint === "/v1/responses"
-                ? {
-                    model,
-                    input: t.text,
-                    tools: [{ type: "web_search" }],
-                    max_tool_calls: SEARCH_CAP,
-                  }
-                : { model, messages: [{ role: "user", content: t.text }] };
+            const body = openaiBatchBody(model, endpoint, t.text, searchCap);
             return JSON.stringify({
               custom_id: `i${i}`,
               method: "POST",
@@ -288,6 +286,8 @@ interface Extracted {
   finishReason: string | null;
   citations: string[] | null;
   searchCount: number | null;
+  /** What the assistant searched for, in order; null = none reported. */
+  searchQueries: string[] | null;
   /** Billed usage from the vendor's batch-result body (lib/engine/usage). */
   usage: BilledUsage;
 }
@@ -304,13 +304,14 @@ function extractOpenAiChat(body: Record<string, unknown>): Extracted {
     finishReason: choices?.[0]?.finish_reason ?? choices?.[0]?.finishReason ?? null,
     citations: null,
     searchCount: null,
+    searchQueries: null,
     // Same normalizer as live: Gemini's thinking tokens sit outside
     // completion_tokens and only show in total_tokens.
     usage: fromChatUsage(body.usage),
   };
 }
 
-function extractOpenAiResponses(body: Record<string, unknown>): Extracted {
+export function extractOpenAiResponses(body: Record<string, unknown>): Extracted {
   const output = (body.output ?? []) as {
     type: string;
     content?: {
@@ -343,11 +344,12 @@ function extractOpenAiResponses(body: Record<string, unknown>): Extracted {
     // Billed searches (tool_usage.web_search.num_requests): with
     // max_tool_calls 3 the output can hold 4 "search" actions billed as 3.
     searchCount: usage.searches,
+    searchQueries: searchQueriesFromResponses(body.output),
     usage,
   };
 }
 
-function extractAnthropic(message: Record<string, unknown>, searchMode: boolean): Extracted {
+export function extractAnthropic(message: Record<string, unknown>, searchMode: boolean): Extracted {
   const content = (message.content ?? []) as {
     type: string;
     text?: string;
@@ -367,6 +369,7 @@ function extractAnthropic(message: Record<string, unknown>, searchMode: boolean)
     finishReason: (message.stop_reason as string | null) ?? null,
     citations: urls.size > 0 ? [...urls] : null,
     searchCount: searchMode ? usage.searches : null,
+    searchQueries: searchMode ? searchQueriesFromAnthropic(message.content) : null,
     usage,
   };
 }
@@ -426,6 +429,7 @@ async function ingest(
           citations: ex.citations,
           coderModel: null,
           searchCount: ex.searchCount,
+          searchQueries: ex.searchQueries,
           inputTokens: totalInput(ex.usage),
           outputTokens: ex.usage.outputTokens,
           text: ex.text,

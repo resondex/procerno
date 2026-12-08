@@ -12,7 +12,18 @@
 export type CodeSchema =
   | "awareness_pr" | "awareness_ce" | "choice" | "criteria" | "premium" | "value"
   | "alt_defensive" | "objections" | "churn_renewal"
-  | "business_case" | "expansion" | "ecosystem" | "advocacy";
+  | "business_case" | "expansion" | "ecosystem" | "advocacy"
+  /** Scan's names-only questions (2026-12-07, SCAN spec): brand mentions only, read from the brands pass -
+   * the coder never runs on them. */
+  | "names";
+
+/** Scan's question stages (2026-12-07, SCAN spec). scan_choice is coded with the choice schema; scan_find and
+ * scan_term are names-only. None of them ever counts in the tracker headline. */
+export const SCAN_STAGES = ["scan_choice", "scan_find", "scan_term"] as const;
+export const NAMES_ONLY_STAGES: ReadonlySet<string> = new Set(["scan_find", "scan_term"]);
+export function isNamesOnlyStage(stage: string): boolean {
+  return NAMES_ONLY_STAGES.has(stage);
+}
 
 export type ViewKey =
   | "headline"
@@ -31,7 +42,10 @@ export type ViewKey =
   | "settled_business_case"
   | "settled_expansion"
   | "settled_ecosystem"
-  | "settled_advocacy";
+  | "settled_advocacy"
+  | "scan_choice"
+  | "scan_find"
+  | "scan_term";
 
 /** The schema the labeler's builder (labeling/build_batch.mts v2SchemaOf,
  * frozen 2026-10-22) and the Set C mode give a cell. Kept identical by the
@@ -57,6 +71,9 @@ export function schemaOf(stage: string, angle: string | null | undefined): CodeS
     case "expansion":
     case "ecosystem":
     case "advocacy": return stage;
+    case "scan_choice": return "choice";
+    case "scan_find":
+    case "scan_term": return "names";
     default: return null;
   }
 }
@@ -84,6 +101,10 @@ export function viewsOf(stage: string, angle: string | null | undefined): ViewKe
     case "expansion": return ["settled_expansion"];
     case "ecosystem": return ["settled_ecosystem"];
     case "advocacy": return ["settled_advocacy"];
+    // Scan stages have their own views - never "headline".
+    case "scan_choice": return ["scan_choice"];
+    case "scan_find": return ["scan_find"];
+    case "scan_term": return ["scan_term"];
     default: return [];
   }
 }
@@ -108,6 +129,8 @@ export const SCHEMA_FIELDS: Record<CodeSchema, readonly string[]> = {
   expansion: [...UNIVERSAL, "relationship_verdict", "growth_stance", "redirect_to", "reasons", "uncoded"],
   ecosystem: [...UNIVERSAL, "relationship_verdict", "pairings", "redirect_to", "reasons", "uncoded"],
   advocacy: [...UNIVERSAL, "relationship_verdict", "case_strength", "redirect_to", "premise_verdict", "premise_quote", "reasons", "uncoded"],
+  // Names-only (Scan): mentions alone; no coder field is asked.
+  names: ["mentions"],
 };
 
 /* ------------------------------ stations ------------------------------ */
@@ -141,6 +164,9 @@ export const STATION_OF: Record<ViewKey, StationKey> = {
   settled_expansion: "customer_base",
   settled_ecosystem: "customer_base",
   settled_advocacy: "customer_base",
+  scan_choice: "consideration",
+  scan_find: "awareness",
+  scan_term: "awareness",
 };
 
 export const STATION_LABEL: Record<StationKey, string> = {

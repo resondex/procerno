@@ -288,9 +288,20 @@ export interface Measure {
 
 /* ------------------------------- type groups ------------------------------- */
 
-const ALL: readonly QuestionType[] = QUESTION_TYPES;
+/** The Scan question types (2026-12-07). */
+const SCAN_TYPES: readonly QuestionType[] = ["scan_choice", "scan_find", "scan_term"];
+/** A named piece in a measure subject's source slot (names_piece): "piece:" + the name, percent-encoded. */
+export const PIECE_PREFIX = "piece:";
+export const pieceSrc = (name: string) => `${PIECE_PREFIX}${encodeURIComponent(name)}`;
+const pieceOfSrc = (src: string) => (src.startsWith(PIECE_PREFIX) ? decodeURIComponent(src.slice(PIECE_PREFIX.length)) : "");
+/** Names-only question types (Scan's scan_find / scan_term): mentions are all they carry. */
+const NAMES_ONLY_TYPES: readonly QuestionType[] = ["scan_find", "scan_term"];
+/** Every question type whose answers are coded (every field a coder writes may be read). */
+const ALL: readonly QuestionType[] = QUESTION_TYPES.filter((t) => !NAMES_ONLY_TYPES.includes(t));
+/** ALL plus the names-only types: for measures that read only mentions, the answer itself or its sources. */
+const ALL_NAMES: readonly QuestionType[] = QUESTION_TYPES;
 /** Types whose schema asks the outcome and the pick. */
-export const PICK_TYPES: readonly QuestionType[] = ["discovery", "use_case", "social_validation", "premium_worth", "repertoire", "comparison_entity", "comparison_class", "switching"];
+export const PICK_TYPES: readonly QuestionType[] = ["discovery", "use_case", "social_validation", "premium_worth", "repertoire", "comparison_entity", "comparison_class", "switching", "scan_choice"];
 const H2H: readonly QuestionType[] = ["comparison_entity", "comparison_class"];
 const KEEP: readonly QuestionType[] = ["churn_triggers", "renewal", "looking_around"];
 const PREMISE: readonly QuestionType[] = ["objections", "churn_triggers", "renewal", "advocacy"];
@@ -356,13 +367,13 @@ const verdict = (id: string, name: string, legal: readonly QuestionType[], field
 export const MEASURES: readonly Measure[] = [
   /* -- brand measures -- */
   // The answers in the scope (k = n): the base a table's "Answers" column and "Based on N answers" print.
-  { id: "answers", name: "Answers", subject: "ai", legal: ALL, base: all, hit: all, print: "whole" },
-  { id: "named", name: "Named", subject: "brand", legal: ALL, base: all, hit: (f, c) => named(f, c), print: "whole" },
-  { id: "recommended", name: "Recommended", subject: "brand", legal: ALL, base: all, hit: (f, c) => recommended(f, c), print: "whole" },
+  { id: "answers", name: "Answers", subject: "ai", legal: ALL_NAMES, base: all, hit: all, print: "whole" },
+  { id: "named", name: "Named", subject: "brand", legal: ALL_NAMES, base: all, hit: (f, c) => named(f, c), print: "whole" },
+  { id: "recommended", name: "Recommended", subject: "brand", legal: ALL_NAMES, base: all, hit: (f, c) => recommended(f, c), print: "whole" },
   { id: "picked", name: "Picked, of all answers", subject: "brand", legal: PICK_TYPES, base: all, hit: (f, c) => picks(f, c), print: "fine" },
   { id: "share_of_picks", name: "Share of picks", subject: "brand", legal: PICK_TYPES, base: inAnalysisPick, hit: (f, c) => picks(f, c), print: "whole" },
   { id: "converts", name: "Recommendations that end as the pick", subject: "brand", legal: PICK_TYPES, base: (f, c) => recommended(f, c), hit: (f, c) => picks(f, c), print: "whole" },
-  { id: "named_not_recommended", name: "Named but not recommended", subject: "brand", legal: ALL, base: all, hit: (f, c) => named(f, c) && !recommended(f, c), print: "whole" },
+  { id: "named_not_recommended", name: "Named but not recommended", subject: "brand", legal: ALL_NAMES, base: all, hit: (f, c) => named(f, c) && !recommended(f, c), print: "whole" },
   {
     id: "negative_when_named_not_recommended",
     name: "Of those named but not recommended, named as one to avoid",
@@ -544,8 +555,8 @@ export const MEASURES: readonly Measure[] = [
 
   /* -- sources: the sites a search assistant's answer cites (sources.ts; one per distinct site). An answer from an
    * assistant that does not search is in no source measure's base. -- */
-  { id: "cites_any", name: "Cites a source", subject: "ai", legal: ALL, base: (f) => f.sources !== null, hit: cited, print: "whole" },
-  { id: "cites", name: "Cites the site", subject: "ai", src: true, legal: ALL, base: cited, hit: citesSite, print: "whole" },
+  { id: "cites_any", name: "Cites a source", subject: "ai", legal: ALL_NAMES, base: (f) => f.sources !== null, hit: cited, print: "whole" },
+  { id: "cites", name: "Cites the site", subject: "ai", src: true, legal: ALL_NAMES, base: cited, hit: citesSite, print: "whole" },
   { id: "cites_when_picked", name: "Cites the site, when the brand is the pick", subject: "brand", src: true, legal: PICK_TYPES, base: (f, c) => cited(f) && picks(f, c), hit: citesSite, print: "whole" },
   {
     // "Another brand" as argues_when_other_picked (ruling 2): another pick of a brand in analysis.
@@ -558,8 +569,8 @@ export const MEASURES: readonly Measure[] = [
     hit: citesSite,
     print: "whole",
   },
-  { id: "cites_site_of", name: "Cites the brand's own site", subject: "brand", legal: ALL, base: cited, hit: (f, c) => !!f.sources?.some((s) => s.owners.some((o) => isSubj(c, o))), print: "whole" },
-  { id: "cites_a_brand_site", name: "Cites a brand's own site", subject: "ai", legal: ALL, base: cited, hit: (f) => !!f.sources?.some((s) => s.owners.length > 0), print: "whole" },
+  { id: "cites_site_of", name: "Cites the brand's own site", subject: "brand", legal: ALL_NAMES, base: cited, hit: (f, c) => !!f.sources?.some((s) => s.owners.some((o) => isSubj(c, o))), print: "whole" },
+  { id: "cites_a_brand_site", name: "Cites a brand's own site", subject: "ai", legal: ALL_NAMES, base: cited, hit: (f) => !!f.sources?.some((s) => s.owners.length > 0), print: "whole" },
 
   /* -- where the text points to its sources (source_ties.ts). Readable = the answer cites at least one source and its
    * text points with numbered marks or links; an answer whose text points nowhere (the Claude search engines) is in
@@ -701,6 +712,26 @@ export const MEASURES: readonly Measure[] = [
     legal: RULE_TYPES,
     base: (f, c) => condReadable(f, c) && condLocated(f, c),
     hit: (f, c) => !!c.src && condStmts(f, c).some((s) => !!s.at?.sites.includes(c.src!)),
+    print: "whole",
+  },
+  /* -- Scan follow-up (2026-12-07): one named piece, and the sites the searches name. Legal on the Scan types only.
+   * The piece rides the subject's source slot with its own prefix, percent-encoded so any name survives a fact id
+   * ("ai/src:piece:<encodeURIComponent(name)>" - PIECE_PREFIX); the search measures carry a site there as the source
+   * measures do. Base of the search measures: answers whose searches were stored (searchSites not null). */
+  { id: "names_piece", name: "Names this piece of yours", subject: "ai", src: true, legal: SCAN_TYPES, base: all, hit: (f, c) => !!c.src && !!f.ownPieces?.includes(pieceOfSrc(c.src)), print: "whole" },
+  { id: "searched_site_filter", name: "Searches carry a site: filter on the site", subject: "ai", src: true, legal: SCAN_TYPES, base: (f) => f.searchSites != null, hit: (f, c) => !!c.src && !!f.searchSites?.filters.includes(c.src), print: "whole" },
+  { id: "searched_any_filter", name: "Searches carry any site: filter", subject: "ai", legal: SCAN_TYPES, base: (f) => f.searchSites != null, hit: (f) => (f.searchSites?.filters.length ?? 0) > 0, print: "whole" },
+  { id: "searched_names_site", name: "Searches name your site (a site: filter on it, or its name)", subject: "ai", src: true, legal: SCAN_TYPES, base: (f) => f.searchSites != null, hit: (f, c) => !!c.src && !!f.searchSites?.named.includes(c.src), print: "whole" },
+  /* -- Scan's own reads (2026-12-07, own_reads.ts): read only where a view opted in; elsewhere the fields are absent
+   * and these count nothing. */
+  { id: "names_own_piece", name: "Names one of your pieces", subject: "ai", legal: ALL_NAMES, base: all, hit: (f) => !!f.ownPieces?.length, print: "whole" },
+  {
+    id: "searched_own_site",
+    name: "Searched one of your sites",
+    subject: "ai",
+    legal: ALL_NAMES,
+    base: (f) => f.searchedOwn != null,
+    hit: (f) => f.searchedOwn === true,
     print: "whole",
   },
 ];
@@ -884,7 +915,10 @@ export type DataPoolKey =
   | "business_case"
   | "expansion"
   | "ecosystem"
-  | "advocacy";
+  | "advocacy"
+  | "scan_choice"
+  | "scan_find"
+  | "scan_term";
 
 export interface DataPool {
   key: DataPoolKey;
@@ -912,6 +946,10 @@ export const DATA_POOLS: readonly DataPool[] = [
   { key: "expansion", types: ["expansion"], station: "customer_base" },
   { key: "ecosystem", types: ["ecosystem"], station: "customer_base" },
   { key: "advocacy", types: ["advocacy"], station: "customer_base" },
+  // Scan (2026-12-07): its own groups, after every tracker group so a tracker's order never moves.
+  { key: "scan_choice", types: ["scan_choice"], station: "consideration" },
+  { key: "scan_find", types: ["scan_find"], station: "awareness" },
+  { key: "scan_term", types: ["scan_term"], station: "awareness" },
 ];
 export const DATA_POOL_BY_KEY: ReadonlyMap<DataPoolKey, DataPool> = new Map(DATA_POOLS.map((p) => [p.key, p]));
 

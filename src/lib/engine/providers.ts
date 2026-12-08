@@ -5,6 +5,7 @@ import { matchKey } from "../brand_key";
 
 import { logCost, withCostContext } from "../cost_log";
 import { fromAnthropicUsage, fromChatUsage, fromResponsesBody, totalInput } from "./usage";
+import { anthropicWebSearchTool, openaiSearchBody, searchQueriesFromAnthropic, searchQueriesFromResponses } from "./search_requests";
 
 export interface ExtractionContext {
   targetBrand: string;
@@ -69,11 +70,10 @@ export interface Engine {
   successor?: string;
 }
 
-/** Web searches one search-mode answer may run, on every vendor that lets
- * us bound it (Anthropic max_uses, OpenAI max_tool_calls; Perplexity is
- * always-grounded and unbounded by design). Uncapped, gpt-5-search ran 7+
- * searches on 22-36% of answers and search fees dominated its cost. */
-export const SEARCH_CAP = 3;
+/** The default search cap (3) and the request builders live in
+ * search_requests.ts (pure, 2026-12-07); re-exported here for existing
+ * importers. A run's own cap is runs.search_cap. */
+export { SEARCH_CAP } from "./search_requests";
 
 /** Extraction-coder-only models: routable like engines, never selectable
  * as answer engines. */
@@ -385,6 +385,10 @@ export async function completeWithEngine(
     /** Per-request deadline override (a long retry generation needs more
      * than the client's stall bound). */
     timeoutMs?: number;
+    /** The run's search cap (runs.search_cap): absent / null = the product
+     * default SEARCH_CAP, 0 = no cap, N = cap N. Ignored by instinct engines
+     * and by Perplexity (no search-count control). */
+    searchCap?: number | null;
   }
 ): Promise<{
   text: string;
@@ -395,6 +399,10 @@ export async function completeWithEngine(
    * but answered from weights; null = not reported (instinct engines, and
    * always-grounded vendors like Perplexity). */
   searchCount: number | null;
+  /** What the assistant searched for, in order (OpenAI Responses action
+   * queries; Anthropic web_search inputs - unverified); null = none
+   * reported (instinct engines, Perplexity). */
+  searchQueries: string[] | null;
   /** Vendor-reported token usage for the answer call - the raw material
    * of the staff financials view. null when a vendor omits it. */
   usage: { input: number | null; output: number | null };
@@ -423,7 +431,7 @@ export async function completeWithEngine(
               tools: [
                 // Server-side web search — the model decides per answer
                 // whether to use it, mirroring claude.ai's default.
-                { type: "web_search_20250305" as const, name: "web_search" as const, max_uses: SEARCH_CAP },
+                anthropicWebSearchTool(opts?.searchCap),
               ],
             }
           : {}),
@@ -454,19 +462,16 @@ export async function completeWithEngine(
           engine.mode === "search"
             ? usage.server_tool_use?.web_search_requests ?? 0
             : null,
+        searchQueries: engine.mode === "search" ? searchQueriesFromAnthropic(res.content) : null,
       };
     }
     if (engine.mode === "search" && !engine.baseURL) {
       // OpenAI search variants go through the Responses API — web search is
       // a first-class tool there, with each search recorded in the output.
       const res = await client().responses.create(
-        {
-          model,
-          input: prompt,
-          tools: [{ type: "web_search" }],
-          // Same bound as Anthropic's max_uses (web_search is the only tool).
-          max_tool_calls: SEARCH_CAP,
-        } as Parameters<ReturnType<typeof client>["responses"]["create"]>[0],
+        // Same bound as Anthropic's max_uses (web_search is the only tool);
+        // the run's cap, or none when the run has no cap.
+        openaiSearchBody(model, prompt, opts?.searchCap) as Parameters<ReturnType<typeof client>["responses"]["create"]>[0],
         // Per-request override: a search answer legitimately runs multiple
         // retrieval rounds (avg 4.4 searches before the cap) - the client's 150s
         // stall bound cut off ~1% of gpt-5-search answers. Only this call
@@ -498,6 +503,7 @@ export async function completeWithEngine(
           r.incomplete_details?.reason ?? (r.status === "completed" ? "stop" : r.status ?? null),
         citations: urls.size > 0 ? [...urls] : null,
         searchCount: billed.searches,
+        searchQueries: searchQueriesFromResponses(output),
       };
     }
     const c = engine.baseURL ? compatClient(engine) : client();
@@ -528,6 +534,7 @@ export async function completeWithEngine(
       finishReason: res.choices[0]?.finish_reason ?? null,
       citations: citations && citations.length > 0 ? citations : null,
       searchCount: null,
+      searchQueries: null,
     };
   }));
 }

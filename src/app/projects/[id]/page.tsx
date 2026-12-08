@@ -6,6 +6,8 @@ import { detailProjectRow } from "@/lib/project_list";
 import { planNextRun } from "@/lib/engine/surfaces";
 import { firstWaveReview } from "@/lib/engine/wording_review";
 import ProjectDashboard, { type Detail } from "./dashboard";
+import ScanPage from "./scan_page";
+import { scanPageProps } from "@/lib/engine/scan_page_props";
 
 /**
  * Server-rendered entry: the tracker's data loads here, straight from
@@ -19,7 +21,7 @@ export default async function ProjectPage({
   searchParams,
 }: {
   params: Promise<{ id: string }>;
-  searchParams: Promise<{ run?: string; starting?: string }>;
+  searchParams: Promise<{ run?: string; starting?: string; view?: string }>;
 }) {
   const { id } = await params;
   const sp = await searchParams;
@@ -33,6 +35,11 @@ export default async function ProjectPage({
   const project = loaded;
   // projectAccess returns "staff" exactly when isStaff(auth) holds.
   const staff = access === "staff";
+  // A Scan (2026-12-07) has its own one-page results; staff can still open the tracker dashboard for its brand board
+  // and run tools (?view=dashboard).
+  if (project.kind === "scan" && !(staff && sp.view === "dashboard")) {
+    return <ScanPage {...await scanPageProps(project, staff)} />;
+  }
   // The first-wave wording review (2026-11-11): only a member who can act
   // on it (write access, never a share link) is shown the warning.
   const reviewFor = async (): Promise<{ open: number } | null> => {
@@ -49,6 +56,9 @@ export default async function ProjectPage({
     reviewFor(),
   ]);
   const codesSource = project.codes_source;
+  // A Sample category (2026-12-07): its page links back to its Sample and, before collection, lists what it will
+  // ask with its buyer (read from the stored setup record; the label alone when the record lacks it).
+  const sample = project.kind === "sample" && project.sample_id ? await sampleContext(project.id, project.sample_id, intents) : null;
   const nextRun = planNextRun({ prompts, intents, runs });
   // Measured-but-held: a collected run whose answers already carry codes
   // (finalize held) - the first paint must read as measured, not "coding".
@@ -95,6 +105,28 @@ export default async function ProjectPage({
       initialRunId={sp.run ?? null}
       starting={sp.starting === "1"}
       initialGateStep={initialGateStep}
+      sample={sample}
     />
   );
+}
+
+async function sampleContext(
+  projectId: string,
+  sampleId: string,
+  intents: { situation: string | null }[]
+): Promise<{ id: string; name: string; buyer: { label: string; description: string | null } | null }> {
+  const [sample, decisionRaw] = await Promise.all([
+    store.getSample(sampleId).catch(() => null),
+    store.getSetupDecision(projectId).catch(() => null),
+  ]);
+  const label = intents.find((i) => i.situation)?.situation ?? null;
+  let description: string | null = null;
+  try {
+    const d = decisionRaw ? (JSON.parse(decisionRaw) as { rooms?: { decided?: { label?: string; description?: string }[] } }) : null;
+    const room = d?.rooms?.decided?.find((r) => r.label === label) ?? d?.rooms?.decided?.[0];
+    description = room?.description ?? null;
+  } catch {
+    description = null;
+  }
+  return { id: sampleId, name: sample?.name ?? "Sample", buyer: label ? { label, description } : null };
 }

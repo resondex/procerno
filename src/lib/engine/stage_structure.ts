@@ -269,9 +269,63 @@ export function stageStructure(cell: StructureCell, brand: string): { shape: str
         "Gives no reason for leaving, and no team, segment or identity the seed does not state.",
       ] };
     }
+    // Scan (2026-12-07, SCAN spec section 6). No buyer: the properties speak of the asker only to keep what the
+    // seed states. scan_term is never reworded, so it has no structure.
+    case "scan_find":
+      return { shape: "asks where to find", properties: [
+        "Asks where to find something to read or consult - sources - never what that material says or an answer to the topic itself.",
+        "Keeps the kind of material the seed asks for, in any words; asking for another kind of material fails.",
+        "Keeps any quality the seed asks of the material, in any words, and adds none the seed lacks.",
+        "Keeps the seed's topic and any audience it names.",
+        "Names no brand, publisher, organization or source, and adds no detail the seed lacks.",
+      ] };
+    case "scan_choice":
+      return { shape: "asks what to get", properties: [
+        "Asks for a named choice in the category - which one or ones to get, use or consider. An ask for how to choose or what to look for asks for no named choice and fails.",
+        "Keeps the category the seed asks about.",
+        "Names no brand.",
+        "Keeps whatever the seed states about who is asking and their situation, compressed or implied is fine, and adds no detail about the asker the seed lacks.",
+      ] };
     default:
       return null;
   }
+}
+
+/**
+ * Scan "asks where to find" readings (2026-12-07): the seed's kind of material and its quality words, read as
+ * strings. Calibrated on the Microsoft Part B wordings (sample_b walk, 63 wordings over seven seeds): the five hand
+ * edits of 2026-12-07 each fail one of these and none of the 58 kept wordings does. Groups whose words a faithful
+ * rewording drops (data: "sources tracking how ...") are left to the model.
+ */
+const SCAN_MATERIAL_GROUPS: { name: string; words: RegExp }[] = [
+  { name: "research", words: /\b(?:research|stud(?:y|ies)|papers?|reports?)\b/i },
+  { name: "benchmarks", words: /\bbenchmark\w*/i },
+  { name: "examples", words: /\b(?:examples?|cases?|case stud(?:y|ies))\b/i },
+  { name: "frameworks", words: /\bframeworks?\b/i },
+];
+/** Words that ask the material be credible (not merely "good"). */
+const SCAN_CREDIBLE = /\b(?:credible|reliable|trustworthy|trusted|dependable|well-supported|well supported|reputable|authoritative|rigorous|peer-reviewed|respected|independent)\b/i;
+/** Any quality word set directly on a piece of material ("solid research"); a quality word on the SOURCE
+ * ("good sources", "reliable sources") is not about the material. */
+const SCAN_QUALITY = "(?:credible|reliable|trustworthy|trusted|dependable|well-supported|reputable|authoritative|rigorous|peer-reviewed|respected|independent|solid|good|high-quality|quality|strong|best|top|great|sound)";
+const SCAN_MATERIAL = "(?:research|stud(?:y|ies)|papers?|reports?|benchmark\\w*|examples?|cases?|case stud(?:y|ies)|frameworks?|data|figures|statistics|stats|numbers|evidence)";
+const SCAN_QUALITY_ON_MATERIAL = new RegExp(`\\b${SCAN_QUALITY}\\s+${SCAN_MATERIAL}\\b`, "i");
+/** A "case studies" seed is the examples kind, not research; "to research" is a verb ("how buyers use it to research
+ * vendors"), never the material asked for. */
+const caseStudiesOut = (t: string) => t.replace(/\bcase stud(?:y|ies)\b/gi, "case").replace(/\bto research\b/gi, "to look into");
+
+function scanFindStringFail(seed: string, text: string): StructureFail | null {
+  for (const g of SCAN_MATERIAL_GROUPS) {
+    const inSeed = g.name === "research" ? g.words.test(caseStudiesOut(seed)) : g.words.test(seed);
+    if (!inSeed) continue;
+    const inText = g.name === "research" ? g.words.test(caseStudiesOut(text)) : g.words.test(text);
+    if (!inText) return { property: 2, reason: `asks for another kind of material than the seed's ${g.name} (string form)`, clear: true };
+  }
+  if (SCAN_CREDIBLE.test(seed) && !SCAN_CREDIBLE.test(text))
+    return { property: 3, reason: "drops the seed's ask that the material be credible (string form)", clear: true };
+  if (!SCAN_QUALITY_ON_MATERIAL.test(seed) && !SCAN_CREDIBLE.test(seed) && SCAN_QUALITY_ON_MATERIAL.test(text))
+    return { property: 3, reason: "adds a quality word to the material the seed does not ask for (string form)", clear: true };
+  return null;
 }
 
 /**
@@ -303,8 +357,14 @@ const HALF_CRITERIA = /^\s*what should (?:i|we) (?:consider|weigh|think about|fa
  * I consider" is two asks and is exempt). */
 const FOLDED_CRITERIA = /\bbefore (?:(?:i|we) )?(?:decid|weigh|consider|settl|choos|pick|figur|narrow)\w*\b(?![^?]*\b(?:and|then)(?: then)? (?:what|consider|weigh|take into|factor|think about)\b)/i;
 
-export function structureStringFail(cell: StructureCell, text: string): StructureFail | null {
+export function structureStringFail(
+  cell: StructureCell,
+  text: string,
+  /** The cell's seed: read only by the Scan readings (2026-12-07); every tracker stage ignores it. */
+  seed?: string
+): StructureFail | null {
   const a = cell.angle.trim().toLowerCase();
+  if (cell.stage === "scan_find" && seed) return scanFindStringFail(seed, text);
   if (cell.stage === "comparison" && (EITHER_WAY.test(text) || (WHY_EITHER.test(text) && !WHY_PICK_ASK.test(text)))) return { property: 2, reason: "asks for reasons either way, forces no single pick (string form)", clear: true };
   if (cell.stage === "alternatives" && a !== "defensive" && a !== "generic" && a !== "" && CONDITIONAL_MOVE.test(text)) return { property: 2, reason: "the move is conditional (string form)", clear: true };
   if (cell.stage === "pricing" && WORTH_CONSIDERING.test(text)) return { property: 3, reason: "asks whether it is worth considering, forces no verdict (string form)", clear: true };
@@ -405,7 +465,7 @@ export async function checkStructure(input: {
       const hit = await store.cacheGet(key, 183 * 24 * 3600 * 1000);
       if (hit) return JSON.parse(hit) as StructureVerdict;
       // The free string readings run whatever happens to the model call.
-      const strings = texts.map((t) => structureStringFail(cell, t));
+      const strings = texts.map((t) => structureStringFail(cell, t, seed));
       const withStrings = (fails: StructureFail[][]): StructureFail[][] => {
         fails.forEach((fs, i) => { const sf = strings[i]; if (sf && !fs.some((f) => f.property === sf.property && f.clear)) fs.unshift(sf); });
         return fails;

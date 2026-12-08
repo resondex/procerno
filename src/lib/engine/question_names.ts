@@ -20,6 +20,10 @@ export const ROW_NAME = {
   hold: "Your customers looking around",
   repertoire: "Habit",
   settled: "Your customers making your case",
+  // Scan's question types (2026-12-07, SCAN spec).
+  scan_choice: "Asks what to get",
+  scan_find: "Asks where to find",
+  scan_term: "Short term",
 } as const;
 
 export type RowSlug = keyof typeof ROW_NAME;

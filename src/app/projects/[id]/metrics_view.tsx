@@ -49,6 +49,7 @@ import {
   type ChartSeries,
 } from "./table_charts";
 import { T } from "./type_scale";
+import { useProduct } from "./product_context";
 
 /**
  * The Data page's pivot (2026-11-11 rebuild; the 2026-10-30 Metrics chassis,
@@ -179,6 +180,8 @@ export function PivotTable({
   /** A ready-made table's one sentence (shown while the controls are folded). */
   desc?: string;
 }) {
+  // A Sample category shows no reason codes: the argument numbers and the Argument dimension are not offered.
+  const { reasons } = useProduct();
   const [drill, setDrill] = useState<EvidenceRequest | null>(null);
   const closeDrill = useCallback(() => setDrill(null), []);
   // The table's sort, kept per table signature so the charts follow it.
@@ -364,7 +367,7 @@ export function PivotTable({
   // ---- controls ----
   const others = (i: number) => measures.filter((_, j) => j !== i).map((m) => m.id);
   const measureChoices = (i: number) =>
-    MEASURES.map((m) => {
+    MEASURES.filter((m) => reasons || !m.arg).map((m) => {
       const bad = illegalReason(m, pool);
       const taken = !bad && others(i).includes(m.id);
       return {
@@ -394,7 +397,7 @@ export function PivotTable({
     return null;
   };
   const dimChoices = (other: DimKey | null, noneLabel: string, noneHint: string) =>
-    DIMS.map((d) => ({
+    DIMS.filter((d) => reasons || d.key !== "argument").map((d) => ({
       value: d.key,
       label: d.key === "none" ? noneLabel : DIM_CHOICE_LABEL[d.key] ?? d.label,
       hint: d.key === "none" ? noneHint : DIM_HINT[d.key],

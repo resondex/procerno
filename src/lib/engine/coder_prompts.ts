@@ -326,7 +326,8 @@ export function buildCoderRequest(
 ): CoderRequest | null {
   if (!cell) return null;
   const schema = schemaOf(cell.stage, cell.angle);
-  if (!schema) return null;
+  // Names-only questions (Scan) are never coded: their rows come from the brands pass (names_only.ts).
+  if (!schema || schema === "names") return null;
   return {
     schema,
     system: systemFor(schema, ctx),

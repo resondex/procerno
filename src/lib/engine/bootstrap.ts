@@ -9,6 +9,7 @@ import { queueJudgedForms } from "./judged_forms";
 import { getDictionarySuggestions } from "./dict_suggest";
 import { prewarmDictionaryExamples } from "./dict_examples";
 import { setRunNote } from "./run_notes";
+import { scanCodebook, scanCodedAnswers, SCAN_DICTIONARY_NOTE } from "./scan_pipeline";
 
 /** Answer bodies one bootstrap drive loads per discovery pass - about what
  * a drive codes at concurrency 16 inside its budget. */
@@ -77,7 +78,12 @@ export async function bootstrapRunChunk(
   // this, more than 2% of answers that always fail were re-bought on every
   // drive, forever.
   const tolerance = Math.ceil(responses.length * 0.02);
-  const missingCodes = responses.filter((r) => r.discovery_codes === null);
+  // A Scan's open census reads only its "asks what to get" answers (scan_pipeline.ts); the brands pass reads every
+  // answer. A tracker's census pool is every answer, as before.
+  const scan = project.kind === "scan";
+  const censusPool = scan ? await scanCodedAnswers(responses, project.id) : responses;
+  const codesTolerance = scan ? Math.ceil(censusPool.length * 0.02) : tolerance;
+  const missingCodes = censusPool.filter((r) => r.discovery_codes === null);
   const missingBrands = responses.filter((r) => r.discovery_brands === null);
   const fails = await store.cacheGetMany(
     [
@@ -94,8 +100,8 @@ export async function bootstrapRunChunk(
   };
   const needCodes = missingCodes.filter((r) => failCount("codes", r.id) < DISCOVERY_MAX_FAILS);
   const needBrands = missingBrands.filter((r) => failCount("brands", r.id) < DISCOVERY_MAX_FAILS);
-  if (needCodes.length > tolerance || needBrands.length > tolerance) {
-    if (needCodes.length > tolerance) {
+  if (needCodes.length > codesTolerance || needBrands.length > tolerance) {
+    if (needCodes.length > codesTolerance) {
       await runOpenDiscovery(await answersFor(needCodes), {
         concurrency: 16,
         deadlineMs: deadline,
@@ -126,7 +132,7 @@ export async function bootstrapRunChunk(
   // codebook built from the rest would not describe the market. The run
   // stops here, still "running", with the reason in its note; the counts
   // expire after a day, so a later drive tries those answers again.
-  if (missingCodes.length * 2 > responses.length || missingBrands.length * 2 > responses.length) {
+  if (missingCodes.length * 2 > censusPool.length || missingBrands.length * 2 > responses.length) {
     await setRunNote(
       runId,
       "running",
@@ -137,9 +143,11 @@ export async function bootstrapRunChunk(
   }
   const fresh = responses;
 
+  // Stage 3 on a Scan: the census's codebook is ratified with no gate (unseen, never shown).
+  if (scan) await scanCodebook(project, censusPool);
   // Stage 3: consolidation -> proposal. One shot per project; a re-drive
   // after the proposal exists skips straight past.
-  if ((project.taxonomy_status ?? "pending") === "pending") {
+  else if ((project.taxonomy_status ?? "pending") === "pending") {
     const proposal = await consolidateTaxonomy(
       project.brand,
       fresh
@@ -248,6 +256,6 @@ export async function bootstrapRunChunk(
     console.error("bootstrap dictionary warm failed:", err);
   }
 
-  await setRunNote(runId, "collected", "codebook proposed - awaiting confirmation");
+  await setRunNote(runId, "collected", scan ? SCAN_DICTIONARY_NOTE : "codebook proposed - awaiting confirmation");
   return "gated";
 }

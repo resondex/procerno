@@ -92,9 +92,12 @@ export default function RunHistory({
   canDelete,
   onView,
   onChanged,
+  oneShot = false,
 }: {
   projectId: string;
   schedule: RunSchedule;
+  /** A Sample category: collected once, so the footer never speaks of a next wave. */
+  oneShot?: boolean;
   /** The wave the dashboard is showing now (complete, or the measured-but-held one). */
   shownRunId: string | null;
   /** Live counter for a wave still collecting. */
@@ -225,7 +228,9 @@ export default function RunHistory({
         ))}
       </ul>
       <p className={`${T.sec} border-t border-line pt-3`}>
-        {nextWaveLine({ schedule, latest: waves[0] ?? null, openWave, canSchedule })}
+        {oneShot
+          ? "This is a sample category: it is collected once, with no further waves."
+          : nextWaveLine({ schedule, latest: waves[0] ?? null, openWave, canSchedule })}
       </p>
     </div>
   );

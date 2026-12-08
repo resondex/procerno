@@ -1143,6 +1143,8 @@ console.log("17. s56 advocacy criticism containment");
     "headline", "premium_tier", "repertoire", "head_to_head_entity", "head_to_head_class", "offensive_capture", "defensive_hold",
     "value", "criteria_taught", "awareness_routing", "awareness_explainer", "doubt", "keep_or_leave",
     "settled_business_case", "settled_expansion", "settled_ecosystem", "settled_advocacy",
+    // Scan's own views (2026-12-07): never "headline".
+    "scan_choice", "scan_find", "scan_term",
   ];
   for (const v of VIEW_KEYS) ok(`view ${v} has a station`, vw.STATION_ORDER.includes(vw.STATION_OF[v]), `(${vw.STATION_OF[v] ?? "none"})`);
   ok("STATION_OF names no view outside the list", Object.keys(vw.STATION_OF).every((k) => VIEW_KEYS.includes(k)));

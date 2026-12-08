@@ -4,6 +4,7 @@ import { useEffect, useState } from "react";
 import type { AwarenessBlock, AwarenessSlice, AwarenessView, Route, WithoutGroup } from "@/lib/engine/view_types";
 import { SortTable, Tip, type Col } from "./table";
 import { AnswersModal, BaseNote, fmtN, Legend, pct, range, rate, rateCol, StackBar, type AnswersTarget, type Part, typeDetailUrl, useEngineSet, viewQuery, EngineTable } from "./view_parts";
+import { useProduct } from "./product_context";
 
 /**
  * The awareness views (2026-10-28): problem recognition (where the AI sends
@@ -65,8 +66,10 @@ function Stat({ value, label, tip }: { value: string; label: string; tip: string
 }
 
 function Lists({ b }: { b: AwarenessBlock }) {
+  // Topics covered are reason codes: never on a Sample category (product_context).
+  const { reasons } = useProduct();
   return (
-    <div className="grid gap-4 md:grid-cols-2 text-[13px]">
+    <div className={`grid gap-4 ${reasons ? "md:grid-cols-2" : ""} text-[13px]`}>
       <div>
         <h3 className="text-[12px] font-medium text-ink-2 mb-1.5">Brands named</h3>
         {b.brands.length === 0 ? (
@@ -87,6 +90,7 @@ function Lists({ b }: { b: AwarenessBlock }) {
           </ul>
         )}
       </div>
+      {reasons && (
       <div>
         <h3 className="text-[12px] font-medium text-ink-2 mb-1.5">What the answers talk about</h3>
         {b.topics.length === 0 ? (
@@ -104,6 +108,7 @@ function Lists({ b }: { b: AwarenessBlock }) {
           </ul>
         )}
       </div>
+      )}
     </div>
   );
 }

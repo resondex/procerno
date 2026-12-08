@@ -2,6 +2,7 @@
 
 import { useEffect, useState } from "react";
 import RunResults from "@/app/projects/[id]/run_results";
+import type { ProductView } from "@/app/projects/[id]/product_context";
 
 /**
  * The public face of a shared dashboard: same results surface the owner
@@ -15,6 +16,7 @@ export default function ShareView({
   codes = false,
   category,
   expiresAt,
+  product,
 }: {
   token: string;
   brand: string;
@@ -24,6 +26,9 @@ export default function ShareView({
   /** For "What the AI says about the <category>". */
   category?: string | null;
   expiresAt: string;
+  /** What the product shows (2026-12-07): a Sample category has no reason-code blocks and no schedule wording.
+   * Absent = a tracker. */
+  product?: ProductView;
 }) {
   // The claim sets the share cookie the results APIs need - the header
   // renders instantly from server props, the results wait one claim.
@@ -59,10 +64,10 @@ export default function ShareView({
         <p className="text-sm text-ink-2">{claimError}</p>
       ) : !runId ? (
         <p className="text-sm text-ink-3">
-          This tracker has no measured results yet.
+          {product?.oneShot ? "This category has no measured results yet." : "This tracker has no measured results yet."}
         </p>
       ) : claimed ? (
-        <RunResults runId={runId} codes={codes} category={category} />
+        <RunResults runId={runId} codes={codes} category={category} product={product} />
       ) : null}
     </main>
   );

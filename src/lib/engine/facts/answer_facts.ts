@@ -198,6 +198,16 @@ export interface AnswerFact {
   /** Question type detail's "how they solve it" groups of an adjacent-routed awareness answer's quote, one per grouping
    * context (type_detail.ts attachQuoteGroups, from the run's saved grouping); absent = not attached. */
   qgroups?: Record<string, string>;
+  /** Scan (2026-12-07, own_reads.ts): the tracker's own pieces the text names; absent = not read (the view did not
+   * opt in, or the project has no pieces). */
+  ownPieces?: string[];
+  /** Scan: whether one of the assistant's searches was aimed at one of the tracker's own sites; absent = not read,
+   * null = no searches stored for this answer. */
+  searchedOwn?: boolean | null;
+  /** Scan (2026-12-07 follow-up, own_reads.ts searchSites): the sites the answer's searches name - `filters` the
+   * site: filters' registrable sites, `named` the own sites named by filter or main label. Absent = not read; null =
+   * no searches stored for this answer. */
+  searchSites?: { filters: string[]; named: string[] } | null;
 }
 
 /** The set of answer facts for one run, with the few tracker-level facts the measures need. */
@@ -581,6 +591,16 @@ export function buildAnswerFacts(data: ViewData, opts: BuildOptions = {}): Answe
       sources: facets.mode === "search" ? sourcesOf(at.citations, ownersOf) : null,
       quote: c.quote ?? "",
     };
+  }
+
+  // Scan's own reads (own_reads.ts), only when the view opted in and there was something to read.
+  if (data.ownReads) {
+    const { pieces, searched, searchSites } = data.ownReads;
+    for (const f of facts) {
+      if (pieces) f.ownPieces = pieces.get(f.responseId) ?? [];
+      f.searchedOwn = searched.has(f.responseId) ? searched.get(f.responseId)! : null;
+      if (searchSites) f.searchSites = searchSites.get(f.responseId) ?? null;
+    }
   }
 
   // Where the text points (source_ties.ts), from the run's saved row - only answers that cite something. A cited

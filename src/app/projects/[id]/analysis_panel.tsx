@@ -32,6 +32,7 @@ import { Fig } from "./view_parts";
 import AnswerText from "./answer_text";
 import { passageOf } from "@/lib/answer_passage";
 import { T } from "./type_scale";
+import { useProduct } from "./product_context";
 import { MatchupDropNote, MatchupGap } from "./matchup_action";
 import { LazyCellPanel, LazyRival, LazyRivalAcross, MatchupConditions, PositionPanelView, hasRivalAcross, hasRivalPanel } from "./panels_v2";
 import { CompProvider } from "./panel_parts";
@@ -824,6 +825,7 @@ export function MoveBox({ p, ctx, why }: { p: Position; ctx: Ctx; why: string[] 
 }
 
 function ContestPanel({ p, ctx }: { p: Position; ctx: Ctx }) {
+  const { reasons } = useProduct();
   const cell = ctx.cells.get(p.cellId);
   const notes = notesOf(p, cell);
   const soft = softLine(notes);
@@ -1029,7 +1031,8 @@ function ContestPanel({ p, ctx }: { p: Position; ctx: Ctx }) {
           more={seeAll(brands.length + 1, "brands")}
         />
       )}
-      <Sec title={pt} preview={argsPreview} full={argsCount > 0 ? argsBody : undefined} more={seeAll(argsCount, "arguments")} />
+      {/* Reason codes: never on a Sample category (product_context). */}
+      {reasons && <Sec title={pt} preview={argsPreview} full={argsCount > 0 ? argsBody : undefined} more={seeAll(argsCount, "arguments")} />}
       <Sec
         title="What it says about the buyer"
         preview={
@@ -1289,6 +1292,7 @@ function RivalArgs({ name, here, preview }: { name: string; here: RivalHere; pre
  * On the pooled open-choice contest the two scopes are the same answers, so
  * there is no switch and the dossier's own sections fold in below. */
 function RivalScoped({ name, p, ctx }: { name: string; p: Position; ctx: Ctx }) {
+  const { reasons } = useProduct();
   const b = (p.brands ?? []).find((x) => normName(x.name) === normName(name))!;
   const d = ctx.findDossier(name);
   const here = b.here;
@@ -1318,7 +1322,7 @@ function RivalScoped({ name, p, ctx }: { name: string; p: Position; ctx: Ctx }) 
   const fbSends = d ? (d.routesThemes.length > 0 ? themeRows(d.routesThemes) : shareRows(d.routesAll ?? [])).slice(0, 3) : [];
   const useFbArgs = !hasArgs && !pooled && fbArgs.length > 0;
   const useFbSends = !hasSends && !pooled && fbSends.length > 0;
-  const thin = [!hasArgs && `what the AI says about the ${cat.plural} when it picks ${name}`, !hasSends && `which buyers it sends to ${name}`].filter(Boolean) as string[];
+  const thin = [reasons && !hasArgs && `what the AI says about the ${cat.plural} when it picks ${name}`, !hasSends && `which buyers it sends to ${name}`].filter(Boolean) as string[];
   const fbAny = useFbArgs || useFbSends;
 
   // Every reason, both ways (the long tail): themes in prod, the flat lists otherwise.
@@ -1404,7 +1408,7 @@ function RivalScoped({ name, p, ctx }: { name: string; p: Position; ctx: Ctx }) 
         more={seeAll(picksN, "brands")}
       />
 
-      {hasArgs && here && (
+      {reasons && hasArgs && here && (
         <Sec
           title={`What the AI says about the ${cat.plural}`}
           preview={<RivalArgs name={name} here={here} preview />}
@@ -1412,7 +1416,7 @@ function RivalScoped({ name, p, ctx }: { name: string; p: Position; ctx: Ctx }) 
           more={seeAll(argsN, "arguments")}
         />
       )}
-      {useFbArgs && d && (
+      {reasons && useFbArgs && d && (
         <Sec
           title={`What the AI says about the ${cat.plural} - across every open buying question`}
           preview={
@@ -1645,6 +1649,7 @@ function DossierFolds({ d, ctx }: { d: Dossier; ctx: Ctx }) {
 }
 
 function RivalAll({ d, from, ctx }: { d: Dossier; from?: string | null; ctx: Ctx }) {
+  const { reasons } = useProduct();
   const fromP = from ? ctx.map.positions[from] : undefined;
   const showScope = !!fromP && from !== "chooses:open:all" && (fromP.brands ?? []).some((x) => normName(x.name) === normName(d.name));
   const args = d.argsAll
@@ -1687,7 +1692,7 @@ function RivalAll({ d, from, ctx }: { d: Dossier; from?: string | null; ctx: Ctx
         full={numRows.length > numPreview.length ? numRows.map((t) => <Fig key={t.label} label={t.label} value={t.value} />) : undefined}
         more={seeAll(numRows.length, "numbers")}
       />
-      {argsAll.length > 0 && (
+      {reasons && argsAll.length > 0 && (
         <Sec
           title={`What the AI says about the ${ctx.cat.plural}`}
           preview={<LiftRows lifts={argsPreview} sides={d.argSides} />}

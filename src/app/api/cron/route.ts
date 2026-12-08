@@ -1,11 +1,12 @@
 import { NextResponse } from "next/server";
+import { appMayCollect } from "@/lib/product_kind";
 import { planAllowsEngine } from "@/lib/auth";
 import { waitUntil } from "@vercel/functions";
 import { store } from "@/lib/store";
 import { apiKeyConfigured, currentEngineIds } from "@/lib/engine/providers";
 import { continueRun, findStalledRuns, runInBackground } from "@/lib/engine/runner";
 import { batchableEngine, hasOpenBatches, pollRunBatches, submitRunBatches } from "@/lib/engine/batch";
-import { planRunSurfaces } from "@/lib/engine/surfaces";
+import { isOneShotProject, planRunSurfaces } from "@/lib/engine/surfaces";
 import { noteMatchupRun } from "@/lib/engine/matchups";
 import { claimWriteLease, editSetupLeaseKey, releaseWriteLease } from "../projects/instrument_write";
 
@@ -66,6 +67,12 @@ export async function GET(req: Request) {
     // Archived trackers keep finishing in-flight runs above but never
     // launch a scheduled one.
     if (project.archived_at) continue;
+    // A Sample's categories are read once and never scheduled (SAMPLE spec
+    // section 3), whatever their schedule field says.
+    if (isOneShotProject(project)) continue;
+    // Nor does the cron start a Scan's collection for now: a Sample category or
+    // a Scan is collected only by Procerno, by hand (Tyler, 2026-12-07).
+    if (!appMayCollect(project)) continue;
     const intervalDays = INTERVAL_DAYS[project.schedule];
     if (!intervalDays) continue;
     if (runs.some((r) => r.status === "pending" || r.status === "running" || r.status === "collected")) {
@@ -106,6 +113,8 @@ export async function GET(req: Request) {
         repeats: CRON_REPEATS,
         pipeline,
         surfaces: await planRunSurfaces(project.id),
+        // The project's search setting rides the run (NULL = the default cap).
+        searchCap: project.search_cap,
       });
       // "Ask this matchup": stamp the run on the matchups planRunSurfaces
       // made live - inside the lease, like every queue write.

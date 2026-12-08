@@ -10,7 +10,9 @@ import { queueUnresolvedNames, runPostQueueSteps } from "./dict_queue";
 import { queueJudgedForms } from "./judged_forms";
 import { batchableEngine, hasOpenBatches, pollRunBatches } from "./batch";
 import { bootstrapRunChunk } from "./bootstrap";
-import { loadRunPrompts } from "./surfaces";
+import { loadRunPrompts, plannedAnswersPerEngine, promptRepeats } from "./surfaces";
+import { namesOnlyRow, splitNamesOnly } from "./names_only";
+import { markScanCoded, scanBrandsPass, SCAN_DICTIONARY_NOTE } from "./scan_pipeline";
 import { coderSource } from "./coder";
 import { codeWaveChunk, coderBlockKey } from "./coding_wave";
 import { preflightDead, setRunNote } from "./run_notes";
@@ -101,7 +103,7 @@ export async function driveRunChunk(
       engines.map(async (m) => {
         try {
           await withCostContext({ purpose: "run:preflight" }, () =>
-            completeWithEngine(m, "Reply with the single word: ok")
+            completeWithEngine(m, "Reply with the single word: ok", { searchCap: run.search_cap })
           );
           return { m, ok: true as const };
         } catch (err) {
@@ -149,10 +151,12 @@ export async function driveRunChunk(
       (r) => `${r.prompt_id}:${r.repeat_idx}:${r.model}`
     )
   );
-  const total = prompts.length * run.repeats * engines.length;
+  // A prompt's own repeat count (a Scan's short terms) when set, else the
+  // run's - prompts x run.repeats x engines for every tracker, as before.
+  const total = plannedAnswersPerEngine(prompts, run) * engines.length;
   const pending: Task[] = [];
   for (const p of prompts) {
-    for (let r = 0; r < run.repeats; r++) {
+    for (let r = 0; r < promptRepeats(p, run); r++) {
       for (const model of engines) {
         if (!doneKeys.has(`${p.id}:${r}:${model}`)) {
           pending.push({
@@ -182,7 +186,7 @@ export async function driveRunChunk(
     // never waits here.
     if (project.dictionary_status !== "confirmed") {
       if (run.status !== "collected") {
-        await setRunNote(runId, "collected", "codebook confirmed - brands awaiting confirmation");
+        await setRunNote(runId, "collected", project.kind === "scan" ? SCAN_DICTIONARY_NOTE : "codebook confirmed - brands awaiting confirmation");
       }
       return "gated";
     }
@@ -194,6 +198,7 @@ export async function driveRunChunk(
 
   const deadline = Date.now() + budgetMs;
   let inserted = 0;
+  const searchCap = run.search_cap;
 
   // Collection stores answers UNCODED (coding null): the text is the
   // expensive, irreplaceable half, and a coder outage must never cost
@@ -214,9 +219,9 @@ export async function driveRunChunk(
       const task = queue[cursorBox.i++];
       if (parked.has(task.model)) continue;
       try {
-        const { text, finishReason, citations, searchCount, usage } = await withCostContext(
+        const { text, finishReason, citations, searchCount, searchQueries, usage } = await withCostContext(
           { purpose: "run:answer" },
-          () => completeWithEngine(task.model, task.promptText)
+          () => completeWithEngine(task.model, task.promptText, { searchCap })
         );
         // An empty answer is a failed collection, not a datum - storing it
         // would waste a coding pass and pollute metrics.
@@ -230,6 +235,7 @@ export async function driveRunChunk(
           citations,
           coderModel: null,
           searchCount,
+          searchQueries,
           inputTokens: usage.input,
           outputTokens: usage.output,
           text,
@@ -385,7 +391,7 @@ export async function codeCollectedChunk(
   const adapter = await store.getReasonsAdapter(projectId);
   const source = coderSource(adapter);
   const coded = new Set(await store.listAnswerCodeIds(runId, source));
-  const uncoded = responses.filter((r) => !coded.has(r.id));
+  let uncoded = responses.filter((r) => !coded.has(r.id));
   const bodies = new Map<string, string>();
   const loadBodies = async (ids: string[]) => {
     const missing = ids.filter((id) => !bodies.has(id));
@@ -412,6 +418,28 @@ export async function codeCollectedChunk(
     return "coding_blocked";
   }
 
+  // Names-only answers (Scan's "where to find" and short-term questions, 2026-12-07) are never coded: their
+  // rows are written from the brands pass under this coder's source, with no model call. Trackers never carry
+  // these stages, so a tracker reads nothing extra here.
+  if (project.kind !== "tracker" && uncoded.length > 0) {
+    const [prompts, intents] = await Promise.all([store.listPrompts(projectId), store.listIntents(projectId)]);
+    const { namesOnly, rest } = splitNamesOnly(uncoded, prompts, intents);
+    // A scheduled Scan run never ran the bootstrap's brands pass: run it here on the answers that lack it.
+    if (project.kind === "scan" && namesOnly.length > 0) await scanBrandsPass(namesOnly, project, deadline);
+    if (namesOnly.length > 0) {
+      const base = { source, run_id: runId, project_id: projectId };
+      const rows = namesOnly.map((r) => namesOnlyRow(r, base)).filter((r): r is NonNullable<typeof r> => r !== null);
+      if (rows.length > 0) await store.upsertAnswerCodes(rows);
+      const waiting = namesOnly.length - rows.length;
+      if (waiting > 0) {
+        // The brands pass has not run on these answers yet: hold rather than finalize without them.
+        await setRunNote(runId, "collected", `${waiting} names-only answer(s) wait for the brands pass before this run can finish`);
+        return "coding_blocked";
+      }
+      uncoded = rest;
+    }
+  }
+
   // Recollect truncated answers at a higher cap BEFORE any coding spend:
   // coding a cut-off answer measures our cap, not the assistant.
   // Only engines that honour the higher cap are retried (completeWithEngine
@@ -436,6 +464,8 @@ export async function codeCollectedChunk(
     const promptText = new Map(
       (await store.listPrompts(projectId)).map((p) => [p.id, p.text])
     );
+    // The run's search cap rides the retry like the first ask.
+    const retryCap = (await store.getRun(runId))?.search_cap ?? null;
     for (const r of retryable) {
       if (Date.now() >= deadline) break;
       const text = promptText.get(r.prompt_id);
@@ -448,6 +478,7 @@ export async function codeCollectedChunk(
           completeWithEngine(r.model, text, {
             maxTokens: TRUNCATION_RETRY_CAP,
             timeoutMs: 240_000,
+            searchCap: retryCap,
           })
         );
         if (!fresh.text.trim()) continue;
@@ -461,6 +492,7 @@ export async function codeCollectedChunk(
             searchCount: fresh.searchCount,
             inputTokens: fresh.usage.input,
             outputTokens: fresh.usage.output,
+            searchQueries: fresh.searchQueries,
           });
           bodies.set(r.id, fresh.text);
           r.finish_reason = fresh.finishReason;
@@ -497,7 +529,11 @@ export async function codeCollectedChunk(
     }
     await setRunNote(runId, "collected", parts.length > 0 ? parts.join("; ") : undefined);
   }
-  if (uncoded.length === 0) return "finalize";
+  if (uncoded.length === 0) {
+    // A Scan's results page reads the coder's source once every answer has a row.
+    await markScanCoded(project, source);
+    return "finalize";
+  }
 
   // Bodies arrive a page ahead of the workers, one shared fetch per page.
   const pages = new Map<number, Promise<void>>();
@@ -526,6 +562,7 @@ export async function codeCollectedChunk(
     console.error(`procerno run ${runId} coding halted: ${wave.message}`);
     return "coding_blocked";
   }
+  if (wave.outcome === "finalize") await markScanCoded(project, source);
   return wave.outcome;
 }
 
@@ -558,7 +595,7 @@ export async function plannedAnswersLanded(run: Run): Promise<boolean> {
     (await store.listResponseMeta(run.id)).map((r) => `${r.prompt_id}:${r.repeat_idx}:${r.model}`)
   );
   for (const p of prompts) {
-    for (let r = 0; r < run.repeats; r++) {
+    for (let r = 0; r < promptRepeats(p, run); r++) {
       for (const m of engines) if (!done.has(`${p.id}:${r}:${m}`)) return false;
     }
   }

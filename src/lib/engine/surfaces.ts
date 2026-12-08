@@ -1,5 +1,6 @@
 import { store } from "../store";
-import type { Intent, Prompt, Run, RunSurface } from "../types";
+import { isSampleProject } from "@/lib/product_kind";
+import type { Intent, Project, Prompt, Run, RunSurface } from "../types";
 import { activateQueuedMatchups, loadMatchupPromptsNotAsked, utcMs } from "./matchups";
 
 /**
@@ -70,6 +71,31 @@ export function promptsForRun(
   return carriedPrompts(run, prompts, worryPromptIds(prompts, intents)).filter(
     (p) => !p.retired && !(notAsked && notAsked.has(p.id))
   );
+}
+
+/** A project that is read once and never scheduled: one category of a
+ * Sample (sample_id set, or kind "sample"). Trackers and Scans schedule as
+ * before (a Scan may repeat on a schedule - SCAN spec section 13). */
+export function isOneShotProject(p: Pick<Project, "kind" | "sample_id">): boolean {
+  return isSampleProject(p);
+}
+
+/** How many times each assistant is asked a prompt in this run: the prompt's
+ * own count when set (2026-12-07, a Scan's short terms), else the run's.
+ * THE per-prompt repeat rule - every task list and every expected-answer
+ * count reads this, so a prompt with no count of its own (every tracker
+ * prompt) is asked exactly run.repeats times, as before. */
+export function promptRepeats(p: Pick<Prompt, "repeats">, run: Pick<Run, "repeats">): number {
+  const own = p.repeats;
+  return own != null && Number.isFinite(own) && own >= 1 ? Math.floor(own) : run.repeats;
+}
+
+/** Planned answers per engine for a run's prompts: the sum of each prompt's
+ * repeats (prompts x run.repeats when no prompt carries its own count). */
+export function plannedAnswersPerEngine(prompts: Pick<Prompt, "repeats">[], run: Pick<Run, "repeats">): number {
+  let n = 0;
+  for (const p of prompts) n += promptRepeats(p, run);
+  return n;
 }
 
 export async function loadRunPrompts(run: Run): Promise<Prompt[]> {

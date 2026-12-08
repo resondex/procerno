@@ -19,6 +19,7 @@ import type { PanelView } from "./analysis_panel";
 import type { AnalysisMapView } from "@/lib/engine/analysis_types";
 import type { DataRequest, DataTab } from "./data_view";
 import { EngineSetContext, MODE_LABEL, TIER_LABEL, type EngineRow } from "./view_parts";
+import { ProductContext, TRACKER_VIEW, type ProductView } from "./product_context";
 
 // Pages the first screen never shows load on demand (next/dynamic): the
 // Data page and the Brief mount only once visited, the legacy Workbench only
@@ -42,6 +43,7 @@ export default function RunResults({
   refreshToken = 0,
   codes = false,
   category,
+  product,
 }: {
   runId: string;
   /** Keys the per-project Panel lens preference (absent on share links). */
@@ -55,9 +57,15 @@ export default function RunResults({
   codes?: boolean;
   /** The tracker's category, for "What the AI says about the <category>". */
   category?: string | null;
+  /** What the project's product shows (product_context.tsx); absent = a tracker's view, every block. */
+  product?: ProductView;
 }) {
   if (codes) {
-    return <CodesResults runId={runId} projectId={projectId} refreshToken={refreshToken} category={category} />;
+    return (
+      <ProductContext.Provider value={product ?? TRACKER_VIEW}>
+        <CodesResults runId={runId} projectId={projectId} refreshToken={refreshToken} category={category} />
+      </ProductContext.Provider>
+    );
   }
   return <LegacyResults runId={runId} refreshToken={refreshToken} />;
 }

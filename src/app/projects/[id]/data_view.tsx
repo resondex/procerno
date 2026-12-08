@@ -10,6 +10,7 @@ import { catPhrase, VCOLOR, VWORD } from "./analysis_panel";
 import { Download } from "./table";
 import { Choice } from "./pivot_controls";
 import { T } from "./type_scale";
+import { useProduct } from "./product_context";
 import { useEngineSet, viewQuery } from "./view_parts";
 import { sanitizeSettings, type PivotSettings } from "./pivot_compute";
 import DataSearchBox from "./data_search_box";
@@ -101,6 +102,11 @@ function writePrefs(scope: string, patch: Prefs) {
 
 const SHOWS: ShowAs[] = ["table", "bars", "dots"];
 const ownOf = (p: Prefs): PivotSettings | null => sanitizeSettings(p.own);
+
+/** A library entry that reads the coder's reason codes (an argument number or the Argument dimension). */
+function readsReasons(e: LibEntry): boolean {
+  return e.row === "argument" || e.col === "argument" || (e.measures ?? []).some((m) => m.startsWith("argues"));
+}
 
 export default function DataPage({
   runId,
@@ -218,13 +224,21 @@ export default function DataPage({
   // ---- which entries show, and what is shown ----
   // Which library entries this payload carries, worked out once per payload
   // (it was re-checked for every entry on every render).
+  // A Sample category shows no reason codes: no table that reads arguments is offered (product_context).
+  const { reasons } = useProduct();
   const availableIds = useMemo(
-    () => new Set(LIBRARY.filter((e) => e.kind !== "pivot" || (wb.loaded && entryAvailable(e, wb.view))).map((e) => e.id)),
-    [wb]
+    () =>
+      new Set(
+        LIBRARY.filter((e) => (reasons || !readsReasons(e)) && (e.kind !== "pivot" || (wb.loaded && entryAvailable(e, wb.view)))).map((e) => e.id)
+      ),
+    [wb, reasons]
   );
   const available = useCallback(
-    (e: LibEntry) => (LIB_BY_ID.get(e.id) === e ? availableIds.has(e.id) : e.kind !== "pivot" || (wb.loaded && entryAvailable(e, wb.view))),
-    [availableIds, wb]
+    (e: LibEntry) =>
+      LIB_BY_ID.get(e.id) === e
+        ? availableIds.has(e.id)
+        : (reasons || !readsReasons(e)) && (e.kind !== "pivot" || (wb.loaded && entryAvailable(e, wb.view))),
+    [availableIds, wb, reasons]
   );
   const firstPivot = useMemo(() => LIBRARY.find((e) => e.kind === "pivot" && availableIds.has(e.id)) ?? null, [availableIds]);
   const fallbackEntry = (): LibEntry => {
@@ -514,6 +528,8 @@ function factsOf(c: MapCell, p: Position | undefined): Facts {
 
 function TypeTable({ map, category }: { map: AnalysisMapView; category?: string | null }) {
   const cat = catPhrase(category);
+  // "About the <category>" reads reason codes: not on a Sample category (product_context).
+  const { reasons } = useProduct();
   const types = useMemo(
     () =>
       map.bands.flatMap((b) =>
@@ -535,7 +551,7 @@ function TypeTable({ map, category }: { map: AnalysisMapView; category?: string 
     ["stand", "Standing"],
     ["num", "Your number"],
     ["leader", "Who leads"],
-    ["about", `About the ${cat.plural}`],
+    ...(reasons ? ([["about", `About the ${cat.plural}`]] as [ColKey, string][]) : []),
     ["to", "Sends buyers to you"],
     ["away", "Sends buyers away"],
   ];
@@ -571,15 +587,15 @@ function TypeTable({ map, category }: { map: AnalysisMapView; category?: string 
             <col style={{ width: "22%" }} />
             <col style={{ width: "13%" }} />
             <col style={{ width: "17%" }} />
-            <col style={{ width: "20%" }} />
-            <col style={{ width: "28%" }} />
+            {reasons && <col style={{ width: "20%" }} />}
+            <col style={{ width: reasons ? "28%" : "48%" }} />
           </colgroup>
           <thead>
             <tr className={`border-b border-line text-left ${T.label}`}>
               <th className={th}>{rowName}</th>
               <th className={th}>{numHead}</th>
               <th className={th}>Who leads</th>
-              <th className={th}>About the {cat.plural}</th>
+              {reasons && <th className={th}>About the {cat.plural}</th>}
               <th className={th}>Sends buyers</th>
             </tr>
           </thead>
@@ -597,7 +613,7 @@ function TypeTable({ map, category }: { map: AnalysisMapView; category?: string 
                   <b className="font-semibold tabular-nums text-ink">{r.num || "-"}</b>
                 </td>
                 <td className={td}>{r.leader || dash}</td>
-                <td className={td}>{r.about || dash}</td>
+                {reasons && <td className={td}>{r.about || dash}</td>}
                 <td className={td}>
                   {r.to || r.away ? (
                     <span className="grid gap-1">

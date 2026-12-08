@@ -10,6 +10,9 @@ import type { ConditionKeysCache } from "./condition_groups";
 import { loadSiteOwnerInputs, siteOwnerStamp, type SiteOwnerLoad } from "./site_owner";
 import { readRunTiesRaw, sourceTiesStamp } from "./source_ties_run";
 import type { StoredRunTies } from "./facts/source_ties";
+import type { OwnReads } from "./facts/own_reads";
+import { loadOwnReads, ownReadsStamp } from "./own_reads_run";
+import { showsReasonCodes } from "../product_kind";
 import type { AnswerCodes, DictionaryEntry, Intent, Project, Prompt, Run } from "../types";
 
 /**
@@ -57,6 +60,9 @@ export interface ViewData {
   /** The run's saved source ties (source_ties_run.ts: which sources each answer's text points to and where each rule
    * sits) - loaded only for views that opt in (ViewExtras.sourceTies); absent or null = unknown (no saved row). */
   sourceTies?: StoredRunTies | null;
+  /** Scan's own reads (facts/own_reads.ts: your pieces named, searches aimed at your sites) - loaded only for views
+   * that opt in (ViewExtras.ownReads); absent or null = nothing to read. */
+  ownReads?: OwnReads | null;
   /** Context-judge verdicts (matchKey -> maker) for names the dictionary
    * cannot place - loaded only for views that opt in. */
   judged?: Map<string, string>;
@@ -83,6 +89,9 @@ export interface ViewExtras {
   /** The run's saved source ties (source_ties_run.ts) - only for views that read them (the workbench). The saved
    * row's hash rides the key (sourceTiesStamp); one cache read, never the answers' bodies. */
   sourceTies?: boolean;
+  /** Scan's own reads (own_reads_run.ts) - only for views that read them; no view opts in yet. Loads the run's
+   * answer bodies when the project has pieces. Their stamp rides the key (ownReadsStamp). */
+  ownReads?: boolean;
 }
 
 /** One coded answer in a view's pool, with its cell and engine. */
@@ -433,6 +442,34 @@ async function readShared(run: Run, project: Project, source: string): Promise<S
   };
 }
 
+/**
+ * A Sample category shows no codebook reasons (SAMPLE spec section 6, 2026-12-07): its coder's reason codes and
+ * topics are stored and never read by a view. The views read the codes with both lists emptied (an asked list
+ * stays an asked, empty list; a list the schema never asked stays null), so every block that reads them - "What
+ * the answer weighs", arguments by who is picked, argument findings, topics covered, the Data page's arguments -
+ * has nothing to show, on every page and share link alike. A tracker's codes pass through untouched.
+ * Memoized on the shared load's array, so the compute memos (keyed on its identity) still hit.
+ */
+const noReasonCodes = new WeakMap<AnswerCodes[], AnswerCodes[]>();
+function viewCodesFor(project: Project, codes: AnswerCodes[]): AnswerCodes[] {
+  if (showsReasonCodes(project)) return codes;
+  let out = noReasonCodes.get(codes);
+  if (!out) {
+    out = codes.map((c) =>
+      (c.reasons && c.reasons.length > 0) || (c.topics && c.topics.length > 0)
+        ? { ...c, reasons: c.reasons ? [] : c.reasons, topics: c.topics ? [] : c.topics }
+        : c
+    );
+    noReasonCodes.set(codes, out);
+  }
+  return out;
+}
+
+/** The cache-key stamp for a project that shows no reason codes; absent on a tracker (its keys stay byte-identical). */
+export function reasonCodesStamp(project: Project): string[] {
+  return showsReasonCodes(project) ? [] : ["reasons:off"];
+}
+
 /** Everything the views read. null = the project reads no codes source yet.
  * The heavy reads come from the shared load (read-only, see SharedLoad);
  * the ViewData wrapper is fresh per call. */
@@ -451,7 +488,8 @@ export async function loadViewData(
     !opts.setupDecision ? Promise.resolve(undefined) : pre.setupDecision !== undefined ? Promise.resolve(pre.setupDecision) : store.getSetupDecision(project.id),
     !opts.codeGroups ? Promise.resolve(undefined) : pre.codeGroups !== undefined ? Promise.resolve(pre.codeGroups) : store.getCodeGroups(project.id),
   ]);
-  const { codes, responses, prompts, intents, dictionary, names } = shared;
+  const { responses, prompts, intents, dictionary, names } = shared;
+  const codes = viewCodesFor(project, shared.codes);
   const data: ViewData = {
     run,
     project,
@@ -467,6 +505,7 @@ export async function loadViewData(
   };
   if (opts.siteOwners) data.siteOwners = await loadSiteOwnerInputs(project, run.id, dictionary);
   if (opts.sourceTies) data.sourceTies = (await readRunTiesRaw(project.id, run.id, source, await cachedRunRevision(run.id))).row;
+  if (opts.ownReads) data.ownReads = await loadOwnReads(project, run.id, dictionary);
   if (opts.judge) {
     const jkey = `${key}:judge`;
     const primed = judgeMemo.get(jkey, () =>
@@ -538,6 +577,8 @@ export async function cachedView<T>(
   if (opts.judge) extras.push(`ctx:${CONTEXT_JUDGE_VERSION}:${CONTEXT_JUDGE_MODEL}`);
   if (opts.siteOwners) extras.push(siteStamp);
   if (opts.sourceTies) extras.push(await sourceTiesStamp(project.id, run.id, source, rev));
+  if (opts.ownReads) extras.push(await ownReadsStamp(project.id));
+  extras.push(...reasonCodesStamp(project));
   // Every view resolves names through brand_resolve; its version re-keys them all.
   extras.push(`resolve:${RESOLVE_VERSION}`);
   const projectHash = createHash("sha256")

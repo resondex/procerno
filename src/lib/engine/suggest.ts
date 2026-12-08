@@ -45,7 +45,13 @@ const PROFILE_SCHEMA = {
  * every previously analyzed brand (the Linear fix never reached a
  * re-created jira tracker). Bump the version marker when the profile
  * prompt's meaning changes. */
-export async function getBrandProfile(brand: string): Promise<BrandProfile> {
+export async function getBrandProfile(
+  brand: string,
+  /** 2026-12-07 (Sample: one brand in several categories): the category the profile is read within. Absent = the
+   * unchanged path - same request, same cache key. Present = it rides the request and the key. */
+  opts: { category?: string | null } = {}
+): Promise<BrandProfile> {
+  const category = opts.category?.trim() || null;
   tagCosts({ purpose: "setup:brand_profile" });
   // p3-segment (2026-10-03, init decision 4): the audience is the
   // category's buyer segment, never the client's positioning - Pixel's
@@ -56,10 +62,10 @@ export async function getBrandProfile(brand: string): Promise<BrandProfile> {
   // what they want - "and what they are trying to get done" came back as the
   // brand's selling points ("...who want strong cameras, smooth performance,
   // and reliable software support"), and the audience feeds every read.
-  const key = cacheKey("analyze2", [BRAND_PROFILE_MODEL, "p5-who", brand]);
+  const key = cacheKey("analyze2", category ? [BRAND_PROFILE_MODEL, "p5-who", brand, category] : [BRAND_PROFILE_MODEL, "p5-who", brand]);
   const hit = await store.cacheGet(key, CACHE_TTL_MS);
   if (hit) return JSON.parse(hit) as BrandProfile;
-  const profile = await suggestBrandProfile(brand);
+  const profile = await suggestBrandProfile(brand, category);
   await store.cacheSet(key, JSON.stringify(profile), { brand });
   return profile;
 }
@@ -370,7 +376,9 @@ export async function lintAndRepair(
 
 /** Estimate a brand's competitive category, rivals, and buyer audience. */
 export async function suggestBrandProfile(
-  brand: string
+  brand: string,
+  /** Optional given category (2026-12-07); null/absent = the unchanged request. */
+  category: string | null = null
 ): Promise<BrandProfile> {
   tagCosts({ purpose: "setup:brand_profile" });
   const res = await openaiClient().chat.completions.create({
@@ -406,7 +414,7 @@ export async function suggestBrandProfile(
           "If the brand is ambiguous or unknown, pick the most likely commercial " +
           "interpretation and answer anyway.",
       },
-      { role: "user", content: brand },
+      { role: "user", content: brandProfileUserContent(brand, category) },
     ],
     response_format: {
       type: "json_schema",
@@ -420,13 +428,21 @@ export async function suggestBrandProfile(
   const raw = res.choices[0]?.message?.content ?? "{}";
   const parsed = JSON.parse(raw) as BrandProfile;
   return {
-    category: parsed.category?.trim() ?? "",
+    // A given category is kept as given: the person chose it.
+    category: category ?? parsed.category?.trim() ?? "",
     competitors: (parsed.competitors ?? [])
       .map((c) => c.trim())
       .filter(Boolean)
       .slice(0, 8),
     audience: cleanAudience(parsed.audience ?? ""),
   };
+}
+
+/** The profile request's user message: the brand alone (unchanged), or the brand with the category it is to be read
+ * within (2026-12-07). Exported for the request-shape test. */
+export function brandProfileUserContent(brand: string, category: string | null): string {
+  if (!category) return brand;
+  return `${brand}\nRead this brand within this category, as given: ${category}. Return it as the category, and pick the competitors and the audience within it.`;
 }
 
 /** The audience is a buyer segment, never a wish list: any clause that

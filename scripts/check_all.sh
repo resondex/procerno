@@ -11,7 +11,7 @@ cd "$(dirname "$0")/.." || exit 1
 OUT="${OUT:-${TMPDIR:-/tmp}/procerno_checks}"
 mkdir -p "$OUT"
 
-names=(types registry links citation panels map fixture serve facts statements data typedetail writer sites ties)
+names=(types registry links citation panels map fixture serve facts statements data typedetail writer sites ties samplescan scan)
 cmd_types="npx tsc --noEmit -p ."
 cmd_registry="npx tsx scripts/stat_registry_harness.mts"
 cmd_links="npx tsx scripts/brief_links_harness.mts"
@@ -30,6 +30,12 @@ cmd_writer="npx tsx scripts/brief_writer_tags_test.mts"
 cmd_sites="npx tsx scripts/site_owner_test.mts"
 # Where the text points to its sources: the reader's cases, a fixed answer, the saved row and the workbench key - on its own copy of the test db.
 cmd_ties="npx tsx scripts/source_ties_test.mts"
+# The Sample / Scan foundation (2026-12-07): storage defaults, search cap request shapes, query capture, per-prompt
+# repeats, names-only rows, own reads and the Scan wording rules - on a fresh temporary store, never the test copy.
+cmd_samplescan="env -u SQLITE_PATH npx tsx scripts/sample_scan_test.mts"
+# The Scan results view (2026-12-07): a small Scan on a fresh temporary store, every number recomputed from its fact
+# id, the base-size rule, the blocks - never the test copy.
+cmd_scan="env -u SQLITE_PATH npx tsx scripts/scan_results_harness.mts"
 # serve_logic_harness builds its own temporary store: SQLITE_PATH must not be set for it.
 cmd_serve="env -u SQLITE_PATH npx tsx scripts/serve_logic_harness.mts"
 

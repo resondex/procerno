@@ -225,6 +225,13 @@ export async function buildEditSetupDraft(project: Project) {
   })();
   const latest = await store.latestRuns([id]);
   if (latest[id]) return null;
+  const sampleFields: { sampleId?: string; sampleName?: string; searchCap?: number | null } = {};
+  if (project.kind === "sample" && project.sample_id) {
+    const sample = await store.getSample(project.sample_id);
+    sampleFields.sampleId = project.sample_id;
+    if (sample) sampleFields.sampleName = sample.name;
+    sampleFields.searchCap = project.search_cap ?? null;
+  }
   const intents = await store.listIntents(id);
   const moderators = (project as unknown as { moderators?: string | null }).moderators;
   if (!moderators || intents.length === 0) return null;
@@ -500,6 +507,9 @@ export async function buildEditSetupDraft(project: Project) {
       step: "prompts",
       studyName: project.name,
       engineSet: project.engine_set,
+      // A Sample category (2026-12-07) resumes in the one-buyer setup, filed under its Sample with its search
+      // setting; absent for every other kind, so a tracker's draft is unchanged.
+      ...sampleFields,
       grid: {
         step: "phrasings",
         fit,

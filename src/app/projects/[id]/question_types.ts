@@ -27,6 +27,9 @@ export const QUESTION_TYPE_LABEL: Record<DataPoolKey, string> = {
   expansion: "Expansion",
   ecosystem: "What to use alongside you",
   advocacy: "Answering a critic",
+  scan_choice: ROW_NAME.scan_choice,
+  scan_find: ROW_NAME.scan_find,
+  scan_term: ROW_NAME.scan_term,
 };
 
 /** Groups in journey order. */

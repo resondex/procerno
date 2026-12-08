@@ -59,6 +59,8 @@ const putSchema = z.object({
   /** Same contract as create: capped to the registry, unknown ids
    * dropped, retired ids resolved to their successors. */
   engines: z.array(z.string().trim().min(1).max(80)).max(ENGINES.length).optional(),
+  /** A Sample category's search setting (null = product default, 0 = no cap, N = cap); ignored on other kinds. */
+  searchCap: z.number().int().min(0).max(20).nullable().optional(),
   grid: z.object({
     moderators: ModeratorsShape,
     /** The setup's offered-vs-accepted record (2026-10-06): MERGED over
@@ -69,7 +71,8 @@ const putSchema = z.object({
     worryDecision: WorryDecisionShape.optional(),
     cells: z
       .array(CellShape)
-      .min(4)
+      // At least 4 for a tracker, checked below; a Sample category (one buyer) may have fewer, as at create.
+      .min(1)
       // Same ceiling as create - the client's custom-question allowance is
       // advisory; the route is the enforcement (edit-setup skipped it).
       .max(80),
@@ -98,6 +101,10 @@ export async function PUT(
   // One save at a time per tracker: the client gives up at 120s and
   // invites a retry, and two in-flight saves used to interleave reset and
   // inserts (a doubled battery doubles collection cost).
+  const isSample = project.kind === "sample";
+  if (!isSample && parsed.data.grid.cells.length < 4) {
+    return NextResponse.json({ error: "a battery needs at least 4 questions" }, { status: 400 });
+  }
   const leaseKey = editSetupLeaseKey(id);
   const lease = await claimWriteLease(leaseKey);
   if (!lease) {
@@ -158,6 +165,9 @@ export async function PUT(
       },
       cells: rows,
     });
+    if (isSample && parsed.data.searchCap !== undefined) {
+      await store.setProjectSearchCap(id, parsed.data.searchCap);
+    }
     // Decision records are advisory, as at create: the instrument is
     // already written, so a record failure logs and never fails the save.
     if (grid.setupDecision) {

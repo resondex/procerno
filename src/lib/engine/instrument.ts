@@ -6782,6 +6782,26 @@ export const STAGE_KEEP: Record<string, string> = {
   // in all 9 paraphrases on four of five brands (p28 served audits).
   alternatives_defensive: "the brand the asker has; the asker's stance toward leaving at the seed's own strength: a move being weighed stays weighed, never decided and never belaboured; an ask for what else is out there, within the category",
   repertoire: "the brand; the asker's habit of buying it, as the seed shows it; an ask whether to stick with it or try something else",
+  // Scan (2026-12-07, SCAN spec section 6): no buyer; the notes name parts, never words.
+  scan_find: "an ask for where to find sources, never for what they say; the kind of material asked for; any quality asked of it, and none added; the topic and any audience; no brand, publisher or source named, no detail added",
+  scan_choice: "an ask for a named choice in the category; the category as the seed says it; no brand named; no detail about the asker the seed lacks",
+};
+
+/** Scan stages that are never reworded (a short term is asked as typed, repeated instead). */
+export const UNREWORDED_STAGES: ReadonlySet<string> = new Set(["scan_term"]);
+
+/** A neutral market read for Scan wordings (2026-12-07): a Scan has no buyer and no setup read, and
+ * generatePhrasings takes a Moderators. Fixed, so a Scan cell's wording cache key is stable. Nothing here is read
+ * as a buyer: Scan cells carry no situation, and the stage library's hints do not cover Scan stages. */
+export const SCAN_BASE: Moderators = {
+  verifiability: "trust",
+  involvement: "considered",
+  think_feel: "think",
+  decision_unit: "solo",
+  rhythm: "one_shot",
+  risk: "performance",
+  channel_retail: false,
+  rationale: "",
 };
 
 /** The keep note for a cell: the stage's, except a defensive alternatives
@@ -6941,8 +6961,10 @@ export async function generatePhrasings(input: {
   tagCosts({ purpose: input.purpose ?? (input.steer ? "health:suggest" : "setup:phrasings") });
   // Retired stages get no paraphrases (a saved draft may still hold such a
   // cell): run on the live cells and give retired positions an empty set.
-  if (input.cells.some((c) => RETIRED_STAGES.has(c.stage))) {
-    const live = input.cells.map((c, i) => ({ c, i })).filter((x) => !RETIRED_STAGES.has(x.c.stage));
+  // Scan short terms (2026-12-07) are never reworded: they get an empty set like a retired stage.
+  if (input.cells.some((c) => RETIRED_STAGES.has(c.stage) || UNREWORDED_STAGES.has(c.stage))) {
+    const live = input.cells.map((c, i) => ({ c, i })).filter((x) => !RETIRED_STAGES.has(x.c.stage) && !UNREWORDED_STAGES.has(x.c.stage));
+    if (live.length === 0) return input.cells.map(() => []);
     const got = await generatePhrasings({ ...input, cells: live.map((x) => x.c) });
     const out: Phrasing[][] = input.cells.map(() => []);
     live.forEach((x, k) => { out[x.i] = got[k] ?? []; });
@@ -7895,7 +7917,7 @@ export async function generatePhrasings(input: {
             uncheckedCells.add(j);
             const before = got[j].length;
             got[j] = got[j].filter((ph) => {
-              const f = structureStringFail(cellsIn[i].cell, ph.text);
+              const f = structureStringFail(cellsIn[i].cell, ph.text, cellsIn[i].seed);
               if (f?.clear) console.warn(`phrasings structure string reading dropped past the budget [${subset[j].stage}] property ${f.property}: ${ph.text.slice(0, 90)} - ${f.reason}`);
               return !f?.clear;
             });

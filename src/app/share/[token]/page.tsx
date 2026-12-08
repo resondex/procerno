@@ -1,6 +1,7 @@
 import { shareLinkFor } from "@/lib/auth";
 import { store } from "@/lib/store";
 import ShareView from "./share_view";
+import { isSampleProject, showsReasonCodes } from "@/lib/product_kind";
 
 /** Server-rendered: the link validates and the header data loads here,
  * so a client opening a share link sees the branded page immediately -
@@ -57,6 +58,8 @@ export default async function SharePage({
       codes={Boolean(project.codes_source)}
       category={project.category}
       expiresAt={link.expiresAt}
+      // A Sample category reads without reason codes and as a one-off (2026-12-07); a tracker passes nothing.
+      product={isSampleProject(project) ? { reasons: showsReasonCodes(project), oneShot: true } : undefined}
     />
   );
 }

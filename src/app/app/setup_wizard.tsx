@@ -35,9 +35,12 @@ import {
   type RosterArgs,
   type ScenarioReviewItem,
   type ScenarioRow,
+  WORRY_STAGES,
 } from "./grid_setup";
 import { ANGLE_SLOTS, angleRivals, classAnglesOf, deriveCheckSpec, rosterRoleOf, sameSeatOf, type RosterClasses, type RosterRole, type RosterRoles } from "@/lib/engine/battery_checks";
 import { Spinner, InlineSpinner } from "../components/spinner";
+import { SAMPLE_LEFT_OUT } from "@/lib/product_kind";
+import { SEARCH_CAP } from "@/lib/engine/search_requests";
 
 /**
  * The setup wizard: a rail of steps, one gate at a time, a fixed footer that
@@ -49,6 +52,23 @@ import { Spinner, InlineSpinner } from "../components/spinner";
 
 export type SetupMode = "classic" | "grid";
 type StepKey = "market" | "scenarios" | "worries" | "stages" | "prompts" | "engines";
+
+/** A Sample category's setup (SAMPLE spec section 4): one buyer, the question types chosen on the coverage map, and
+ * the worries gate AFTER the map - shown only when a worry question type is chosen. */
+const SAMPLE_STEPS: { key: StepKey; label: string }[] = [
+  { key: "market", label: "This category" },
+  { key: "scenarios", label: "The buyer" },
+  { key: "stages", label: "Question types" },
+  { key: "worries", label: "Buyer worries" },
+  { key: "prompts", label: "Questions" },
+  { key: "engines", label: "Assistants & search" },
+];
+
+/** Customer names for the stages a Sample leaves out (the coverage map's line under the table). */
+const LEFT_OUT_LABEL: Record<string, string> = { criteria: "What to look for" };
+
+/** The search setting a Sample category stores (projects.search_cap): null = the product default, 0 = no cap. */
+const SEARCH_CAP_MAX = 20;
 
 const STEPS: Record<SetupMode, { key: StepKey; label: string }[]> = {
   grid: [
@@ -324,6 +344,12 @@ interface WizardDraft {
    * its head-to-heads report as portfolio routing). */
   rosterParents?: Record<string, string>;
   clientParent?: string;
+  /** A Sample category's setup (2026-12-07): the Sample it belongs to - the wizard runs in one-buyer mode, creates
+   * the category under the Sample and starts no run. Absent on a tracker's draft. */
+  sampleId?: string;
+  sampleName?: string;
+  /** The category's search setting (projects.search_cap): absent/null = the product default, 0 = no cap. */
+  searchCap?: number | null;
 }
 
 /** Every roster field the draft stores, as one value (2026-10-25): a
@@ -439,11 +465,19 @@ interface Props {
    * tracker's instrument and Save replaces it in place - no draft chips,
    * no new tracker, never a run. Locked out once any run exists. */
   editProjectId?: string;
+  /** Set up one category of a Sample (2026-12-07, staff only): one buyer, the question-type menu without "What to
+   * look for", the worries gate after the map, a search setting, and create files the project under the Sample
+   * with no run. A resumed sample draft carries the same in its saved state. `category` seeds the market step;
+   * `copyStages` (another category's question types) replaces the engine's recommended ticks on the first read. */
+  sample?: { id: string; name: string; category?: string; copyStages?: string[] };
 }
 
-export function SetupWizard({ mode, brand, draft, engineOptions, onClose, onCreated, onCreating, onDraftsChanged, onCloseSave, demo = false, editProjectId }: Props) {
-  const steps = STEPS[mode];
+export function SetupWizard({ mode, brand, draft, engineOptions, onClose, onCreated, onCreating, onDraftsChanged, onCloseSave, demo = false, editProjectId, sample }: Props) {
   const saved = (draft?.wizard ?? null) as WizardDraft | null;
+  const sampleId = sample?.id ?? saved?.sampleId ?? null;
+  const sampleName = sample?.name ?? saved?.sampleName ?? null;
+  const sampleMode = sampleId !== null && mode === "grid";
+  const steps = sampleMode ? SAMPLE_STEPS : STEPS[mode];
 
   // Drafts saved before the paraphrases step merged into Prompts resume there.
   const savedStep: StepKey =
@@ -466,7 +500,9 @@ export function SetupWizard({ mode, brand, draft, engineOptions, onClose, onCrea
   // longer tells an unfinished write apart.
   const resumeWrite = savedStep === "stages" && !!saved?.cellsInFlight && !!saved?.grid;
   const resumedRef = useRef(false);
-  const [category, setCategory] = useState(draft?.category ?? "");
+  const [category, setCategory] = useState(draft?.category || sample?.category || "");
+  /** A Sample category's search setting; null = the product default. */
+  const [searchCap, setSearchCap] = useState<number | null>(saved?.searchCap ?? null);
   const [competitors, setCompetitors] = useState<string[]>(draft?.competitors ?? []);
   const [compDraft, setCompDraft] = useState("");
   const [rosterRoles, setRosterRoles] = useState<RosterRoles | undefined>(saved?.rosterRoles);
@@ -481,7 +517,14 @@ export function SetupWizard({ mode, brand, draft, engineOptions, onClose, onCrea
   const [audience, setAudience] = useState(draft?.audience ?? "");
   const [prompts, setPrompts] = useState<DraftPrompt[] | null>(draft?.prompts ?? null);
   const [editing, setEditing] = useState(false);
-  const [grid, setGrid] = useState<GridState | null>(() => normalizeGrid(saved?.grid ?? null));
+  const [grid, setGrid] = useState<GridState | null>(() => {
+    const g = normalizeGrid(saved?.grid ?? null);
+    // A resumed Sample draft never offers the stages a Sample leaves out,
+    // whatever the saved grid holds (the compose paths filter them too).
+    if (!g || !sampleMode) return g;
+    const out = (k: string) => Object.prototype.hasOwnProperty.call(SAMPLE_LEFT_OUT, k);
+    return { ...g, stages: g.stages.filter((s) => !out(s.key)), keptStages: g.keptStages.filter((k) => !out(k)) };
+  });
   /** The grid as of the last update, rendered or not (2026-10-24): every
    * grid write goes through updateGrid, which applies it here first, so a
    * result landing after an await merges into the grid as it is NOW -
@@ -553,7 +596,9 @@ export function SetupWizard({ mode, brand, draft, engineOptions, onClose, onCrea
 
   /** The plan's buying-scenario cap (PLAN_SCENARIO_CAPS); 4 until the
    * plan loads, then Starter/Growth tighten to 3. */
-  const [scenarioCap, setScenarioCap] = useState(4);
+  const [planScenarioCap, setScenarioCap] = useState(4);
+  // A Sample category reads exactly one buyer; a tracker reads what its plan includes.
+  const scenarioCap = sampleMode ? 1 : planScenarioCap;
   /** The caller's plan tier - gates enterprise-only affordances (the
    * whole-battery rewrite). Null until loaded = hidden. */
   const [plan, setPlan] = useState<string | null>(null);
@@ -572,6 +617,7 @@ export function SetupWizard({ mode, brand, draft, engineOptions, onClose, onCrea
     setupId: draftId,
     brand, category, competitors: allCompetitors(), audience, rosterRoles, rosterClasses,
     maxScenarios: scenarioCap,
+    leaveOutStages: sampleMode ? Object.keys(SAMPLE_LEFT_OUT) : undefined,
     state: grid, setState: updateGrid, getState: () => gridRef.current, setBusy, setError,
   });
 
@@ -591,9 +637,15 @@ export function SetupWizard({ mode, brand, draft, engineOptions, onClose, onCrea
     // Pre-pick = the pool's recommended measurement plan, the FIRST time
     // only, on the grid as it is now; the user's deviation from it is
     // recorded at create (worry_decision).
+    // A Sample's worries come after the map: only the worry types it kept are pre-picked.
     updateGrid((cur) =>
       cur && cur.worries === undefined && (cur.worryPool?.length ?? 0) > 0
-        ? { ...cur, worries: recommendedWorryPairs(cur.worryPool ?? []).slice(0, worryCap ?? Infinity) }
+        ? {
+            ...cur,
+            worries: recommendedWorryPairs(cur.worryPool ?? [])
+              .filter((w) => !sampleMode || cur.keptStages.includes(w.stage))
+              .slice(0, worryCap ?? Infinity),
+          }
         : cur
     );
   }
@@ -632,7 +684,7 @@ export function SetupWizard({ mode, brand, draft, engineOptions, onClose, onCrea
       .catch(() => {});
     // A draft resumed directly onto the scenarios gate never passes goTo;
     // warm its near-variant pools here.
-    if (step === "scenarios") gridApi.warmWorries();
+    if (step === "scenarios" && !sampleMode) gridApi.warmWorries();
     // Resumed on the market step with a known category: warm the read.
     if (step === "market" && category.trim()) gridApi.warmRead();
     // Resumed mid-flow: warm whatever the NEXT gate will ask for.
@@ -856,7 +908,8 @@ export function SetupWizard({ mode, brand, draft, engineOptions, onClose, onCrea
     const res = await fetch("/api/setup", {
       method: "POST",
       headers: { "Content-Type": "application/json", ...(draftId ? { "x-setup-id": draftId } : {}) },
-      body: JSON.stringify({ brand, skipBattery: true }),
+      // A Sample category reads the brand within the category being set up (SAMPLE spec section 4).
+      body: JSON.stringify({ brand, skipBattery: true, ...(sampleMode && category.trim() ? { category: category.trim() } : {}) }),
       signal: AbortSignal.timeout(120_000),
     }).catch(() => null);
     if (!res) {
@@ -931,6 +984,7 @@ export function SetupWizard({ mode, brand, draft, engineOptions, onClose, onCrea
       ...(Object.keys(rosterReasons).length > 0 ? { rosterReasons } : {}),
       ...(Object.keys(rosterParents).length > 0 ? { rosterParents } : {}),
       ...(clientParent ? { clientParent } : {}),
+      ...(sampleMode && sampleId ? { sampleId, ...(sampleName ? { sampleName } : {}), searchCap } : {}),
     };
     // The body is fixed NOW (the state at the call); only the send queues.
     const body = JSON.stringify({
@@ -1006,7 +1060,8 @@ export function SetupWizard({ mode, brand, draft, engineOptions, onClose, onCrea
     // pools for scenario draws, the worry pool while the scenarios are
     // reviewed, cells while the map is reviewed, paraphrases while the
     // seeds are reviewed. Silent; failures cost nothing.
-    if (k === "scenarios") gridApi.warmWorries(g);
+    // A Sample draws the worry pool only once a worry question type is kept (the worries step follows the map).
+    if (k === "scenarios" && !sampleMode) gridApi.warmWorries(g);
     if (k === "worries") void landOnWorries(g);
     if (k === "stages") { gridApi.warmCells(g, ro); void gridApi.loadValueLines(g); }
     if (k === "prompts" && mode === "grid") gridApi.warmPhrasings(g, ro);
@@ -1134,8 +1189,14 @@ export function SetupWizard({ mode, brand, draft, engineOptions, onClose, onCrea
       const started = readInFlight ?? nowStamp();
       setReadInFlight(started);
       void persist("market", null, prompts, machinePrompts, reviewedPrompts, cellsInFlight, { read: started, roster: snap, competitors: comps });
-      const next = await gridApi.compose(undefined, false, rosterArgsOf(comps, snap));
+      let next = await gridApi.compose(undefined, false, rosterArgsOf(comps, snap));
       setReadInFlight(null);
+      // "Copy the question types from another category" (Sample screen): the copied ticks replace the
+      // recommendation, as far as this category's map offers those types.
+      const copy = sampleMode ? sample?.copyStages : undefined;
+      if (next && copy && copy.length > 0) {
+        next = updateGrid((cur) => (cur ? { ...cur, keptStages: cur.stages.filter((st) => copy.includes(st.key)).map((st) => st.key) } : cur));
+      }
       if (next) goTo("scenarios", next, prompts, machinePrompts, reviewedPrompts, roster);
       else void persist("market", null, prompts, machinePrompts, reviewedPrompts, cellsInFlight, { read: null, roster: snap, competitors: comps });
       return;
@@ -1186,6 +1247,30 @@ export function SetupWizard({ mode, brand, draft, engineOptions, onClose, onCrea
    * unchanged rows are never rechecked; a declined suggestion ("keep
    * mine") is deliberately NOT recorded, so it pops up again on the next
    * confirm. A reviewer failure never blocks the gate. */
+  /** Past the buyers: a tracker's worries gate, or - on a Sample, whose worries follow the question types - the
+   * coverage map. */
+  function afterScenarios(g: GridState | null) {
+    if (sampleMode) void enterCoverage(g);
+    else goTo("worries", g);
+  }
+
+  /** Past the coverage map on a Sample: the worries step when a worry question type is kept, else the questions
+   * are written. Worry picks for a type no longer kept are dropped first (a kept pick would bring its type back). */
+  function afterCoverage() {
+    if (!sampleMode) {
+      void writeCells();
+      return;
+    }
+    const g = updateGrid((cur) => {
+      if (!cur || cur.worries === undefined) return cur;
+      const kept = new Set(cur.keptStages);
+      const picks = cur.worries.filter((w) => kept.has(w.stage));
+      return { ...cur, worries: cur.keptStages.some((k) => WORRY_STAGES.has(k)) ? picks : undefined };
+    });
+    if (g && g.keptStages.some((k) => WORRY_STAGES.has(k))) goTo("worries", g);
+    else void writeCells();
+  }
+
   async function confirmScenarios() {
     // The room fields freeze while the check runs (2026-10-25): an edit
     // typed after the click used to land on the live grid while the check
@@ -1217,7 +1302,7 @@ export function SetupWizard({ mode, brand, draft, engineOptions, onClose, onCrea
       setBusy("Recomposing…");
       await recomposing;
       setBusy(null);
-      goTo("worries", gridRef.current);
+      afterScenarios(gridRef.current);
       return;
     }
     setBusy("Checking your scenarios…");
@@ -1233,7 +1318,7 @@ export function SetupWizard({ mode, brand, draft, engineOptions, onClose, onCrea
     const [, res] = await Promise.all([recomposing, resP]);
     setBusy(null);
     if (!res || !res.ok) {
-      goTo("worries", gridRef.current);
+      afterScenarios(gridRef.current);
       return;
     }
     const data = await res.json().catch(() => ({}));
@@ -1259,7 +1344,7 @@ export function SetupWizard({ mode, brand, draft, engineOptions, onClose, onCrea
     if (passed.length > 0) {
       updateGrid((cur) => (cur ? { ...cur, reviewedScenarios: [...(cur.reviewedScenarios ?? []), ...passed] } : cur));
     }
-    if (flagged.length === 0) goTo("worries", gridRef.current);
+    if (flagged.length === 0) afterScenarios(gridRef.current);
     else setReview(flagged);
   }
 
@@ -1323,11 +1408,11 @@ export function SetupWizard({ mode, brand, draft, engineOptions, onClose, onCrea
         setChecking(null);
       }
       if (movedSince > 0) setError(blockedMsg);
-      else if (next) goTo("worries", next);
+      else if (next) afterScenarios(next);
     } else if (movedSince > 0) {
       setError(blockedMsg);
     } else {
-      goTo("worries");
+      afterScenarios(gridRef.current);
     }
   }
 
@@ -1855,6 +1940,8 @@ export function SetupWizard({ mode, brand, draft, engineOptions, onClose, onCrea
           competitors: allCompetitors(),
           rosterRoles,
           engines: engineSet,
+          // A Sample category keeps its search setting with the edit.
+          ...(sampleMode ? { searchCap } : {}),
           grid: {
             moderators: grid!.moderators,
             // Recommended-vs-decided: the worry recommender's training data.
@@ -1908,6 +1995,8 @@ export function SetupWizard({ mode, brand, draft, engineOptions, onClose, onCrea
         competitors: allCompetitors(),
         rosterRoles,
         engines: engineSet,
+        // A Sample category (2026-12-07): filed under its Sample, with its search setting.
+        ...(sampleMode && sampleId ? { kind: "sample", sampleId, searchCap } : {}),
         ...(usingGrid
           ? {
               grid: {
@@ -1975,6 +2064,11 @@ export function SetupWizard({ mode, brand, draft, engineOptions, onClose, onCrea
         .catch(() => {})
         .finally(() => onDraftsChanged());
     }
+    // A Sample category is collected once, by staff, when they start it from its page: no run here.
+    if (sampleMode) {
+      onCreated(data.project.id);
+      return;
+    }
     const panel: string[] = data.project.engine_set?.length ? data.project.engine_set : engineSet;
     void fetch(`/api/projects/${data.project.id}/runs`, {
       method: "POST",
@@ -2021,7 +2115,7 @@ export function SetupWizard({ mode, brand, draft, engineOptions, onClose, onCrea
    * conditions the Prompts footer enforces, so the rail can't jump past
    * a question left without its paraphrases. */
   const promptsReady =
-    promptCount >= 4 &&
+    promptCount >= (sampleMode ? 1 : 4) &&
     (mode !== "grid" ||
       (grid !== null &&
         grid.step === "phrasings" &&
@@ -2030,6 +2124,10 @@ export function SetupWizard({ mode, brand, draft, engineOptions, onClose, onCrea
           .every((c) => c.phrasings.some((p) => p.text.trim()))));
 
   /* --------------------------------- footer -------------------------------- */
+
+  /** Fewest questions the Prompts step accepts: a tracker's battery needs 4; a Sample category may ask as few as
+   * one question type with one question. */
+  const minQuestions = sampleMode ? 1 : 4;
 
   let footerLeft: string = "";
   // The footer's action is named, not a closure: the handlers read the
@@ -2046,12 +2144,15 @@ export function SetupWizard({ mode, brand, draft, engineOptions, onClose, onCrea
     };
   } else if (step === "scenarios" && grid) {
     const active = grid.scenarios.length;
-    footerLeft =
-      active > scenarioCap
+    footerLeft = sampleMode
+      ? active > 1
+        ? `${active} buyers ticked - a sample reads one; untick ${active - 1}`
+        : "One buyer"
+      : active > scenarioCap
         ? `${active} scenarios active - your plan includes ${scenarioCap}; untick ${active - scenarioCap}`
         : `${active} of ${scenarioCap} scenarios`;
     footerAction = {
-      label: busy ?? "These are my buyers",
+      label: busy ?? (sampleMode ? "This is my buyer" : "These are my buyers"),
       run: "scenarios",
       disabled:
         busy !== null || active === 0 || active > scenarioCap ||
@@ -2062,11 +2163,11 @@ export function SetupWizard({ mode, brand, draft, engineOptions, onClose, onCrea
     const planCount = grid.worryPool ? recommendedWorryPairs(grid.worryPool).length : 0;
     footerLeft = grid.worryPool
       ? worryCap === null
-        ? `${picked} picked · ${planCount} recommended - worries collect on monthly waves`
+        ? `${picked} picked · ${planCount} recommended${sampleMode ? "" : " - worries collect on monthly waves"}`
         : `${picked} of ${worryCap} worries picked`
       : "";
     footerAction = {
-      label: busy ?? "These are my worries",
+      label: busy ?? (sampleMode ? "These are my worries - write the questions" : "These are my worries"),
       run: "worries",
       disabled:
         busy !== null || !grid.worryPool || picked === 0 ||
@@ -2077,9 +2178,12 @@ export function SetupWizard({ mode, brand, draft, engineOptions, onClose, onCrea
     const cells = plan.reduce((n, s) => n + s.cells, 0);
     // Per stage at its own depth (Social validation fills to 5).
     const promptsPlanned = plan.reduce((n, s) => n + s.cells * phrasingTarget(s.stage), 0);
-    footerLeft = `${grid.keptStages.length} stages · ${grid.scenarios.length} scenarios → ${cells} questions → ~${promptsPlanned} prompts`;
+    footerLeft = sampleMode
+      ? `${grid.keptStages.length} question type${grid.keptStages.length === 1 ? "" : "s"} · one buyer → ${cells} questions → ~${promptsPlanned} wordings`
+      : `${grid.keptStages.length} stages · ${grid.scenarios.length} scenarios → ${cells} questions → ~${promptsPlanned} prompts`;
+    const worryNext = sampleMode && grid.keptStages.some((k) => WORRY_STAGES.has(k));
     footerAction = {
-      label: busy ?? "This is my coverage",
+      label: busy ?? (sampleMode ? (worryNext ? "These are my question types - pick the worries" : "These are my question types") : "This is my coverage"),
       run: "stages",
       disabled: busy !== null || grid.keptStages.length === 0 || grid.scenarios.some((s) => !s.label.trim()),
     };
@@ -2099,7 +2203,7 @@ export function SetupWizard({ mode, brand, draft, engineOptions, onClose, onCrea
       footerAction = {
         label: busy ?? "These are my questions - write the prompts",
         run: "prompts",
-        disabled: busy !== null || live.length < 4,
+        disabled: busy !== null || live.length < minQuestions,
       };
     } else if (missing) {
       footerLeft = `${promptCount} prompts across ${live.length} questions${
@@ -2108,7 +2212,7 @@ export function SetupWizard({ mode, brand, draft, engineOptions, onClose, onCrea
       footerAction = {
         label: busy ?? "These are my questions - write the missing prompts",
         run: "prompts",
-        disabled: busy !== null || live.length < 4,
+        disabled: busy !== null || live.length < minQuestions,
       };
     } else {
       footerLeft = `${promptCount} prompts across ${live.length} questions${
@@ -2117,7 +2221,7 @@ export function SetupWizard({ mode, brand, draft, engineOptions, onClose, onCrea
       footerAction = {
         label: busy ?? "These are my prompts",
         run: "prompts",
-        disabled: busy !== null || promptCount < 4,
+        disabled: busy !== null || promptCount < minQuestions,
       };
     }
   } else if (step === "prompts" && mode === "classic") {
@@ -2126,6 +2230,17 @@ export function SetupWizard({ mode, brand, draft, engineOptions, onClose, onCrea
       label: busy ?? "These are my prompts",
       run: "classic",
       disabled: busy !== null || promptCount < 4,
+    };
+  } else if (step === "engines" && sampleMode) {
+    footerLeft = `Collected once, when you start it: ${promptCount.toLocaleString()} wordings × ${engineSet.length || 1} assistant${
+      engineSet.length === 1 ? "" : "s"
+    } = ${(promptCount * (engineSet.length || 1)).toLocaleString()} answers`;
+    footerAction = {
+      label: editProjectId
+        ? (submitting ? "Saving setup…" : "Save setup - no collection starts")
+        : submitting ? "Creating…" : "Create category - no collection starts",
+      run: "create",
+      disabled: submitting || engineSet.length === 0 || promptCount < 1,
     };
   } else if (step === "engines") {
     footerLeft = `First run: ${promptCount.toLocaleString()} prompts × ${
@@ -2155,8 +2270,14 @@ export function SetupWizard({ mode, brand, draft, engineOptions, onClose, onCrea
   function onFooterClick(run: FooterRun) {
     if (run === "market") void confirmMarket();
     else if (run === "scenarios") void confirmScenarios();
-    else if (run === "worries") void enterCoverage();
-    else if (run === "stages") void writeCells();
+    else if (run === "worries") {
+      // A Sample's worries follow the map: confirming them writes the questions (the map's progress view shows it).
+      if (sampleMode) {
+        setStep("stages");
+        void writeCells();
+      } else void enterCoverage();
+    }
+    else if (run === "stages") afterCoverage();
     else if (run === "prompts") void confirmPrompts();
     else if (run === "classic") void confirmClassicPrompts();
     else if (run === "demoClose") onClose();
@@ -2172,7 +2293,7 @@ export function SetupWizard({ mode, brand, draft, engineOptions, onClose, onCrea
       {/* rail */}
       <nav className="w-56 shrink-0 border-r border-line px-5 py-5 flex flex-col gap-1 bg-surface-1">
         <span className="text-[11px] font-semibold uppercase tracking-wide text-ink-3 mb-2">
-          {mode === "grid" ? "Buyer Landscape" : "Visibility scan"}
+          {sampleMode ? (sampleName ? `Sample - ${sampleName}` : "Sample category") : mode === "grid" ? "Buyer Landscape" : "Visibility scan"}
         </span>
         {steps.map((s, i) => {
           const state = i < stepIndex ? "done" : i === stepIndex ? "current" : i <= reached ? "reached" : "ahead";
@@ -2398,6 +2519,7 @@ export function SetupWizard({ mode, brand, draft, engineOptions, onClose, onCrea
               onRewordScenario={(i, avoid) => void gridApi.rewordScenario(i, avoid)}
               onWarmReview={warmScenarioReview}
               maxScenarios={scenarioCap}
+              oneBuyer={sampleMode}
               fitBrand={brand}
               fitCategory={category}
               rivals={allCompetitors().filter((c) => { const r = rosterRoleOf(c, rosterRoles); return r === "same_seat" || r === "bench"; })}
@@ -2428,6 +2550,7 @@ export function SetupWizard({ mode, brand, draft, engineOptions, onClose, onCrea
                 setState={updateGrid}
                 cap={worryCap}
                 busy={busy !== null}
+                oneShot={sampleMode}
               />
             )
           )}
@@ -2447,6 +2570,12 @@ export function SetupWizard({ mode, brand, draft, engineOptions, onClose, onCrea
                 brand={brand}
                 category={category}
                 setupId={draftId ?? undefined}
+                worriesAfter={sampleMode}
+                leftOut={
+                  sampleMode
+                    ? Object.entries(SAMPLE_LEFT_OUT).map(([key, why]) => ({ label: LEFT_OUT_LABEL[key] ?? key, why }))
+                    : undefined
+                }
               />
             )
           )}
@@ -2627,7 +2756,60 @@ export function SetupWizard({ mode, brand, draft, engineOptions, onClose, onCrea
               </p>
             </div>
           )}
-          {step === "engines" && (
+          {step === "engines" && sampleMode && (
+            <div className="grid gap-4 max-w-2xl">
+              <span className="text-sm font-semibold uppercase tracking-wide text-primary">
+                Assistants <span className="font-normal normal-case tracking-normal text-ink-3">(asked once, every wording on each)</span>
+              </span>
+              <EnginePicker
+                options={engineOptions}
+                selected={engineSet}
+                onToggle={(id, checked) => setEngineSet((prev) => (checked ? [...prev, id] : prev.filter((m) => m !== id)))}
+                onPreset={(list) => setEngineSet(() => list)}
+              />
+              <div className="grid gap-2 border-t border-line pt-4">
+                <span className="text-sm font-semibold uppercase tracking-wide text-primary">Search</span>
+                <p className="text-[13px] text-ink-3 -mt-1">
+                  How many web searches an assistant that searches may run for one answer.
+                </p>
+                <label className="flex items-center gap-2 text-[13px]">
+                  <input type="radio" name="search-cap" checked={searchCap === null} onChange={() => setSearchCap(null)} />
+                  The usual limit - {SEARCH_CAP} searches per answer
+                </label>
+                <label className="flex items-center gap-2 text-[13px]">
+                  <input type="radio" name="search-cap" checked={searchCap === 0} onChange={() => setSearchCap(0)} />
+                  No limit
+                </label>
+                <label className="flex items-center gap-2 text-[13px]">
+                  <input
+                    type="radio"
+                    name="search-cap"
+                    checked={searchCap !== null && searchCap > 0}
+                    onChange={() => setSearchCap(searchCap !== null && searchCap > 0 ? searchCap : SEARCH_CAP)}
+                  />
+                  At most
+                  <input
+                    type="number"
+                    min={1}
+                    max={SEARCH_CAP_MAX}
+                    className="input w-16 py-0.5"
+                    value={searchCap !== null && searchCap > 0 ? searchCap : ""}
+                    placeholder={String(SEARCH_CAP)}
+                    onChange={(e) => {
+                      const n = Math.round(Number(e.target.value));
+                      if (Number.isFinite(n) && n >= 1) setSearchCap(Math.min(n, SEARCH_CAP_MAX));
+                    }}
+                  />
+                  searches per answer
+                </label>
+              </div>
+              <p className="text-[13px] text-ink-3">
+                {editProjectId ? "Saving replaces this category's questions" : "Creating the category writes its questions"} under{" "}
+                {sampleName ? `"${sampleName}"` : "its sample"}. Nothing is collected until it is started from the category&apos;s page.
+              </p>
+            </div>
+          )}
+          {step === "engines" && !sampleMode && (
             <div className="grid gap-3 max-w-2xl">
               <span className="text-sm font-semibold uppercase tracking-wide text-primary">
                 AI engines <span className="font-normal normal-case tracking-normal text-ink-3">(the tracker&apos;s core panel - every run and the trend measure these)</span>

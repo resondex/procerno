@@ -43,6 +43,12 @@ const createSchema = z.object({
    * successors) - a hardcoded 8 rejected every full-panel Confirm with a
    * 400, the same defect the PATCH route had. */
   engines: z.array(z.string().trim().min(1).max(80)).max(ENGINES.length).optional(),
+  /** Product kind (2026-12-07): tracker (default) | sample | scan. A sample
+   * category belongs to a sample (sampleId) and is read once. */
+  kind: z.enum(["tracker", "sample", "scan"]).optional(),
+  sampleId: z.string().uuid().optional(),
+  /** Searches allowed per search answer: null/absent = SEARCH_CAP, 0 = no cap. */
+  searchCap: z.number().int().min(0).max(20).nullable().optional(),
   // User-reviewed battery from /api/prompts/generate; templates when absent.
   prompts: z
     .array(
@@ -74,7 +80,8 @@ const createSchema = z.object({
        * on the project as setup_decision, opaque to this route. */
       setupDecision: SetupDecisionShape.optional(),
       journeys: JourneysShape.optional(),
-      cells: z.array(CellShape).min(4).max(80),
+      // A tracker's battery holds at least 4 questions (checked below); a Sample category may ask one.
+      cells: z.array(CellShape).min(1).max(80),
     })
     .optional(),
 });
@@ -118,6 +125,11 @@ export async function POST(req: Request) {
       { status: 400 }
     );
   }
+  // A tracker's grid battery holds at least 4 questions; a Sample category (2026-12-07) may ask fewer.
+  const sampleCreate = !!parsed.data.sampleId || parsed.data.kind === "sample";
+  if (parsed.data.grid && !sampleCreate && parsed.data.grid.cells.length < 4) {
+    return NextResponse.json({ error: "a battery needs at least 4 questions" }, { status: 400 });
+  }
   // One create at a time per user: a double-submit (or a retry while the
   // first is still writing) gets a 409 instead of a second tracker, and
   // the plan-limit check below runs inside the lease, so two creates can
@@ -155,11 +167,13 @@ async function create(
   if (auth.userId !== null) {
     const plan = await getPlanFor(auth);
     // Archived trackers don't count against the plan; unarchiving
-    // re-checks the limit instead.
+    // re-checks the limit instead. Sample categories (2026-12-07, staff-made
+    // in this phase - checked below) neither count nor are limited.
     const existing = (await store.listProjects(auth.userId)).filter(
-      (p) => !p.archived_at
+      (p) => !p.archived_at && p.kind !== "sample"
     );
-    if (existing.length >= PLAN_TRACKER_LIMITS[plan]) {
+    const sampleCreate = !!data.sampleId || data.kind === "sample";
+    if (!sampleCreate && existing.length >= PLAN_TRACKER_LIMITS[plan]) {
       return NextResponse.json(
         {
           error: `The ${plan} plan includes ${PLAN_TRACKER_LIMITS[plan]} tracker${PLAN_TRACKER_LIMITS[plan] === 1 ? "" : "s"} - upgrade for more`,
@@ -182,6 +196,14 @@ async function create(
     }
   }
 
+  if (data.sampleId || data.kind === "sample") {
+    // Samples are staff-only in phase 1 (SAMPLE spec section 4); a category must name its sample.
+    if (auth.userId !== null && !(await isStaff(auth))) {
+      return NextResponse.json({ error: "Samples are staff-only for now" }, { status: 403 });
+    }
+    const sample = data.sampleId ? await store.getSample(data.sampleId) : null;
+    if (!sample) return NextResponse.json({ error: "sample not found" }, { status: 404 });
+  }
   const { brand, competitors, category } = data;
   const audience = data.audience || null;
   // No seed taxonomy at creation: the reason taxonomy is discovered from the
@@ -215,6 +237,9 @@ async function create(
     moderators: grid ? JSON.stringify(grid.moderators) : null,
     scenarioJourneys: grid?.journeys ? JSON.stringify(grid.journeys) : null,
     instrumentVersion: grid ? 1 : 0,
+    ...(data.kind || data.sampleId ? { kind: data.kind ?? "sample" } : {}),
+    ...(data.sampleId ? { sampleId: data.sampleId } : {}),
+    ...(data.searchCap !== undefined ? { searchCap: data.searchCap } : {}),
   });
   try {
     if (rows && grid) {

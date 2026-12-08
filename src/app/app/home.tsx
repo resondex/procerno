@@ -106,6 +106,13 @@ export default function AppHome({
       return;
     }
     const mode = ((full.wizard as { mode?: SetupMode } | null)?.mode ?? "classic") as SetupMode;
+    // The old Visibility scan is retired (2026-12-07): a saved classic setup
+    // never creates one - it continues in the new Scan setup with its brand
+    // and category. Existing classic trackers are untouched.
+    if (mode !== "grid") {
+      router.push(scanSetupHref(full.brand, full.category));
+      return;
+    }
     setWizard({ mode, brand: full.brand, draft: full });
   }
 
@@ -141,10 +148,29 @@ function draftTitle(d: SetupDraft): string {
 
 function draftStatus(d: SetupDraft): string {
     const w = d.wizard as { mode?: SetupMode; step?: keyof typeof STEP_LABEL } | null;
-    const set = w?.mode === "grid" ? "Buyer Landscape" : "Visibility scan";
+    if (w?.mode !== "grid") return "Visibility scan - retired; continues in the new Scan setup";
+    const set = "Buyer Landscape";
     const at = w?.step ? STEP_LABEL[w.step] : d.prompts ? "prompts written" : "setup in progress";
     return `${set} · ${at}`;
   }
+
+  // A Sample category's draft (2026-12-07) belongs to its Sample and resumes
+  // from the Sample's page in the one-buyer setup; the list here names the
+  // Samples instead of showing those drafts as tracker setups.
+  const sampleIdOf = (d: SetupDraft) => {
+    const v = (d.wizard as { sampleId?: unknown } | null)?.sampleId;
+    return typeof v === "string" && v ? v : null;
+  };
+  const trackerDrafts = drafts.filter((d) => !sampleIdOf(d));
+  const sampleDrafts = [...drafts.reduce((m, d) => {
+    const id = sampleIdOf(d);
+    if (!id) return m;
+    const name = (d.wizard as { sampleName?: unknown } | null)?.sampleName;
+    const g = m.get(id) ?? { id, name: typeof name === "string" && name ? name : "Sample", count: 0 };
+    g.count += 1;
+    m.set(id, g);
+    return m;
+  }, new Map<string, { id: string; name: string; count: number }>()).values()];
 
   return (
     <div className={creating ? "grid gap-8" : "grid gap-10 max-w-2xl"}>
@@ -226,25 +252,26 @@ function draftStatus(d: SetupDraft): string {
             </button>
             <button
               type="button"
-              onClick={() => start("classic")}
+              // The Scan setup (2026-12-07) - its own short flow; the classic wizard path no longer starts new trackers here.
+              onClick={() => router.push(`/scan/new?brand=${encodeURIComponent(brand.trim())}`)}
               disabled={!brand.trim()}
               className="rounded-lg border border-line px-4 py-3 text-left grid gap-0.5 text-sm font-medium text-ink hover:border-primary disabled:opacity-50"
             >
               <span>Start Visibility scan</span>
               <span className="text-[11px] font-normal text-ink-3">
-                the standard GEO battery, running in minutes
+                your questions or ours - who is named, picked and cited
               </span>
             </button>
           </div>
         </form>
       </section>
 
-      {drafts.length > 0 && (
+      {trackerDrafts.length > 0 && (
         <section>
           <h2 className="section-label mb-3">Saved setups</h2>
           {resumeError && <p className="text-sm text-danger mb-2">{resumeError}</p>}
           <ul className="grid gap-2">
-            {drafts.map((d) => (
+            {trackerDrafts.map((d) => (
               <li key={d.id} className="card flex items-center justify-between gap-4 px-5 py-3.5">
                 <div className="min-w-0">
                   <span className="font-semibold text-[15px]">{draftTitle(d)}</span>
@@ -256,7 +283,7 @@ function draftStatus(d: SetupDraft): string {
                     onClick={() => void resumeDraft(d)}
                     className="text-sm font-semibold text-primary hover:opacity-80"
                   >
-                    Continue →
+                    {(d.wizard as { mode?: SetupMode } | null)?.mode === "grid" ? "Continue →" : "Open Scan setup →"}
                   </button>
                   <button
                     type="button"
@@ -271,6 +298,21 @@ function draftStatus(d: SetupDraft): string {
             ))}
           </ul>
         </section>
+      )}
+      {sampleDrafts.length > 0 && (
+        <p className="text-[13px] text-ink-3">
+          Sample categories in setup are kept with their Sample:{" "}
+          {sampleDrafts.map((g, i) => (
+            <span key={g.id}>
+              {i > 0 && ", "}
+              <Link href={`/samples/${g.id}`} className="font-medium text-primary hover:opacity-80">
+                {g.name}
+              </Link>{" "}
+              ({g.count})
+            </span>
+          ))}
+          .
+        </p>
       )}
 
       <section>
@@ -455,4 +497,11 @@ function RunHint({
   };
   const s = map[run.status];
   return <span className={`text-xs font-medium ${s.cls}`}>{s.label}</span>;
+}
+
+/** The new Scan setup, carrying a retired classic draft's brand and category. */
+function scanSetupHref(brand: string, category: string | null | undefined): string {
+  const q = new URLSearchParams({ brand: brand.slice(0, 80) });
+  if (category && category.trim()) q.set("category", category.trim().slice(0, 120));
+  return `/scan/new?${q.toString()}`;
 }

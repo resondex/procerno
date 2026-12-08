@@ -1076,6 +1076,9 @@ export interface GridSetupArgs {
   rosterClasses?: RosterClasses;
   /** The plan's scenario cap; defaults to the absolute maximum. */
   maxScenarios?: number;
+  /** Stage keys this setup does not offer (a Sample leaves out "What to look for" - SAMPLE_LEFT_OUT): dropped from
+   * every compose's stage list, so they are never shown, recommended or kept. Absent = every stage (a tracker). */
+  leaveOutStages?: readonly string[];
   state: GridState | null;
   setState: (s: GridState | null | ((prev: GridState | null) => GridState | null)) => void;
   /** The grid as of the last setState call, including updates React has
@@ -1095,6 +1098,9 @@ export interface GridSetupArgs {
 
 export function useGridSetup(a: GridSetupArgs) {
   const cap = a.maxScenarios ?? MAX_SCENARIOS;
+  /** The compose's stage list less the stages this setup does not offer. */
+  const offered = (stages: GridStage[]): GridStage[] =>
+    a.leaveOutStages && a.leaveOutStages.length > 0 ? stages.filter((st) => !a.leaveOutStages!.includes(st.key)) : stages;
   /** The latest grid (see GridSetupArgs.getState). */
   const cur = (): GridState | null => (a.getState ? a.getState() : a.state);
   /** The roster to build a request from: the caller's, else this render's. */
@@ -1211,6 +1217,7 @@ export function useGridSetup(a: GridSetupArgs) {
       if (!edit?.silent) a.setBusy(null);
       return null;
     }
+    data.stages = offered(data.stages);
     // A brand rebuild changes SCENARIOS ONLY. "How they generally decide"
     // is the market's decision structure - and may carry the user's own
     // pill edits - so the forBrand read's re-rolled base is discarded and
@@ -1233,6 +1240,7 @@ export function useGridSetup(a: GridSetupArgs) {
       if (superseded()) return masked ? cur() : null;
       a.setBusy(null);
       if (!masked) return null;
+      masked.stages = offered(masked.stages);
       const live = cur() ?? before;
       // Stage overrides survive the rebuild exactly as they survive an
       // edited recompose: a kept-but-not-recommended stage (an advisory
@@ -2398,10 +2406,12 @@ interface RoomCheckUi {
 export function ScenariosGate({
   state, setState, onRecompose, onRecomposeBase, onSuggestScenario, onAddReserve, onNearScenario, onRewordScenario, onWarmReview, busy,
   maxScenarios = MAX_SCENARIOS, readDelta, fitBrand, fitCategory, onRebuildForBrand,
-  onBackToCategory, rivals, picks, setupId, locked = false,
+  onBackToCategory, rivals, picks, setupId, locked = false, oneBuyer = false,
 }: {
   state: GridState;
   setState: (s: GridState) => void;
+  /** A Sample category reads one buyer (SAMPLE spec section 4): the cap line speaks of that, not of plans. */
+  oneBuyer?: boolean;
   /** The confirm's quality check is running (2026-10-25): room wording,
    * additions and deletions are frozen, so nothing changes after the check
    * read it and goes forward unchecked. */
@@ -2909,7 +2919,12 @@ export function ScenariosGate({
           and every result traces to one kind of buyer.
         </p>
       </HowItWorks>
-      {cap < MAX_SCENARIOS && (
+      {oneBuyer ? (
+        <p className="text-[12px] text-ink-3">
+          A sample reads <span className="font-medium text-ink">one buyer</span> in each category. To use
+          another suggestion, untick this one first.
+        </p>
+      ) : cap < MAX_SCENARIOS && (
         <p className="text-[12px] text-ink-3">
           Your plan runs <span className="font-medium text-ink">{cap} buying
           scenarios</span> - the {cap + 1}th column unlocks on the Pro plan.
@@ -2928,7 +2943,9 @@ export function ScenariosGate({
               disabled={busy || (!sc.on && active.length >= cap)}
               title={
                 !sc.on && active.length >= cap
-                  ? `Your plan runs ${cap} buying scenarios - untick one to make room for this one`
+                  ? oneBuyer
+                    ? "A sample reads one buyer - untick the current one to use this one"
+                    : `Your plan runs ${cap} buying scenarios - untick one to make room for this one`
                   : undefined
               }
               onChange={(e) => updateRow(i, { on: e.target.checked }, true)}
@@ -3451,8 +3468,13 @@ function ValueLineEditor({ value, disabled, onChange, options, recommended, cate
 }
 
 export function CoverageGate({
-  state, setState, busy, onEditWorries, brand, category, setupId,
+  state, setState, busy, onEditWorries, brand, category, setupId, worriesAfter = false, leftOut,
 }: {
+  /** The worries gate comes AFTER this map (a Sample, SAMPLE spec section 4): worry stages are ticked here like any
+   * other, and the worries step follows only when one is kept. Absent = the tracker order (worries own them). */
+  worriesAfter?: boolean;
+  /** Stages this setup does not offer, each with the line saying why (a Sample: product_kind SAMPLE_LEFT_OUT). */
+  leftOut?: { label: string; why: string }[];
   state: GridState;
   /** Takes an updater too: the per-room judgment lands after a fetch and
    * must merge into the grid as it is then. */
@@ -3535,7 +3557,7 @@ export function CoverageGate({
   // Worry-era battery: the worries gate OWNS the doubt stages - their rows
   // reflect the picks (read-only here) instead of per-scenario dots that
   // stopped being true when doubt cells went invariant-per-worry.
-  const worryRow = (key: string) => state.worries !== undefined && WORRY_STAGES.has(key);
+  const worryRow = (key: string) => !worriesAfter && state.worries !== undefined && WORRY_STAGES.has(key);
   const worriesFor = (key: string) => (state.worries ?? []).filter((w) => w.stage === key);
 
   const renderRow = (s: GridStage) => {
@@ -3794,6 +3816,11 @@ export function CoverageGate({
             : `+ ${hidden.length} not-recommended stage${hidden.length === 1 ? "" : "s"} available (${hidden.map((s) => s.label).join(", ")})`}
         </button>
       )}
+      {(leftOut ?? []).map((l) => (
+        <p key={l.label} className="text-[12px] text-ink-3">
+          <span className="font-medium text-ink-2">{l.label}</span> - {l.why}
+        </p>
+      ))}
       {tip && (
         <div
           data-stage-tip
@@ -3861,8 +3888,10 @@ const STANCE_LABEL: Record<string, string> = {
  * recommended stance arrives pre-set (the top worries pre-picked); zero
  * chips on a worry simply leaves it unmeasured. */
 export function WorriesGate({
-  state, setState, cap, busy,
+  state, setState, cap, busy, oneShot = false,
 }: {
+  /** A Sample category: collected once, so the line about monthly waves does not apply. */
+  oneShot?: boolean;
   state: GridState;
   setState: (s: GridState) => void;
   /** null = uncapped (the recommendation layer steers volume). */
@@ -3929,8 +3958,7 @@ export function WorriesGate({
         The worries buyers actually voice about your brand - pick the ones worth measuring{cap !== null ? ` (up to ${cap})` : ""}.
         Each chip is one question battery: a prospect deciding, a customer
         thinking of leaving, or the renewal moment. A worry can be measured at more than
-        one moment{cap !== null ? " - each costs a pick" : ""}. Worries collect on monthly
-        waves, so extra picks cost little.
+        one moment{cap !== null ? " - each costs a pick" : ""}.{oneShot ? "" : " Worries collect on monthly waves, so extra picks cost little."}
       </p>
       {ordered.map((w) => {
         const pickedAny = w.stances.some((s) => has(w.worry, s));

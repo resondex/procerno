@@ -15,6 +15,7 @@ import type {
   ResponseMetaRow,
   ResponseStatsRow,
   MentionRow,
+  Sample,
   SetupDraft,
   Store,
 } from "../types";
@@ -388,6 +389,32 @@ function ensureSchema(): Promise<void> {
       // projects.coder_inputs (2026-10-29): the tracker's frozen coder prompt
       // inputs (flag vocabulary, advocacy criticisms), JSON.
       await sql`ALTER TABLE projects ADD COLUMN IF NOT EXISTS coder_inputs TEXT`;
+      // Sample / Scan foundation (2026-12-07): every column defaults to the
+      // tracker behaviour (kind 'tracker', NULL = product default / none).
+      // None of these tables is hashed by row text in runDataRevision.
+      await sql`ALTER TABLE projects ADD COLUMN IF NOT EXISTS kind TEXT NOT NULL DEFAULT 'tracker'`;
+      await sql`ALTER TABLE projects ADD COLUMN IF NOT EXISTS sample_id TEXT`;
+      await sql`ALTER TABLE projects ADD COLUMN IF NOT EXISTS search_cap INTEGER`;
+      await sql`ALTER TABLE projects ADD COLUMN IF NOT EXISTS own_assets TEXT`;
+      await sql`ALTER TABLE runs ADD COLUMN IF NOT EXISTS search_cap INTEGER`;
+      await sql`ALTER TABLE prompts ADD COLUMN IF NOT EXISTS repeats INTEGER`;
+      await sql`CREATE TABLE IF NOT EXISTS samples (
+        id TEXT PRIMARY KEY,
+        owner_id TEXT,
+        name TEXT NOT NULL,
+        brand TEXT NOT NULL,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+      )`;
+      // What a search answer searched for: its own table, NOT a responses
+      // column - runDataRevision hashes responses by whole-row text, and a
+      // new column (even NULL) would change that text for every stored
+      // answer and re-key every saved view.
+      await sql`CREATE TABLE IF NOT EXISTS response_search_queries (
+        response_id TEXT PRIMARY KEY,
+        run_id TEXT NOT NULL,
+        queries TEXT NOT NULL
+      )`;
+      await sql`CREATE INDEX IF NOT EXISTS idx_response_search_queries_run ON response_search_queries(run_id)`;
       await sql`DROP INDEX IF EXISTS idx_responses_task`;
       await sql`CREATE UNIQUE INDEX IF NOT EXISTS idx_responses_task_engine
         ON responses(run_id, prompt_id, repeat_idx, model)`;
@@ -452,6 +479,19 @@ function rowToProject(r: Record<string, unknown>): Project {
     instrument_version: (r.instrument_version as number) ?? 0,
     codes_source: (r.codes_source as string | null) ?? null,
     archived_at: iso(r.archived_at) ?? null,
+    kind: ((r.kind as Project["kind"] | null) ?? "tracker") as Project["kind"],
+    sample_id: (r.sample_id as string | null) ?? null,
+    search_cap: r.search_cap == null ? null : Number(r.search_cap),
+    created_at: iso(r.created_at)!,
+  };
+}
+
+function rowToSample(r: Record<string, unknown>): Sample {
+  return {
+    id: r.id as string,
+    owner_id: (r.owner_id as string | null) ?? null,
+    name: r.name as string,
+    brand: r.brand as string,
     created_at: iso(r.created_at)!,
   };
 }
@@ -513,8 +553,12 @@ function flagRow(r: Record<string, unknown>): PromptFlagRow {
 }
 
 function promptRow(r: Record<string, unknown>): Prompt {
+  // prompts.repeats (2026-12-07) rides the row only when set, so a prompt with no own count is byte-identical to
+  // before in every payload that carries it.
+  const { repeats, ...rest } = r;
   return {
-    ...r,
+    ...rest,
+    ...(repeats != null ? { repeats: Number(repeats) } : {}),
     flagged: (r.flagged as number) ?? 0,
     retired: (r.retired as number) ?? 0,
     staged: (r.staged as number) ?? 0,
@@ -592,6 +636,7 @@ function rowToRun(r: Record<string, unknown>): Run {
     status: r.status as Run["status"],
     pipeline: ((r.pipeline as Run["pipeline"]) ?? "live"),
     surfaces: parseSurfaces(r.surfaces),
+    search_cap: r.search_cap == null ? null : Number(r.search_cap),
     error: (r.error as string | null) ?? null,
     started_at: iso(r.started_at),
     completed_at: iso(r.completed_at),
@@ -615,9 +660,73 @@ export const pgStore: Store = {
   async createProject(input) {
     const sql = await db();
     const id = crypto.randomUUID();
-    await sql`INSERT INTO projects (id, name, brand, competitors, category, audience, user_id, reason_taxonomy, engine_set, moderators, scenario_journeys, instrument_version)
-      VALUES (${id}, ${input.name}, ${input.brand}, ${JSON.stringify(input.competitors)}, ${input.category}, ${input.audience}, ${input.userId}, ${JSON.stringify(input.reasonTaxonomy)}, ${JSON.stringify(input.engineSet)}, ${input.moderators ?? null}, ${input.scenarioJourneys ?? null}, ${input.instrumentVersion ?? 0})`;
+    await sql`INSERT INTO projects (id, name, brand, competitors, category, audience, user_id, reason_taxonomy, engine_set, moderators, scenario_journeys, instrument_version, kind, sample_id, search_cap)
+      VALUES (${id}, ${input.name}, ${input.brand}, ${JSON.stringify(input.competitors)}, ${input.category}, ${input.audience}, ${input.userId}, ${JSON.stringify(input.reasonTaxonomy)}, ${JSON.stringify(input.engineSet)}, ${input.moderators ?? null}, ${input.scenarioJourneys ?? null}, ${input.instrumentVersion ?? 0}, ${input.kind ?? "tracker"}, ${input.sampleId ?? null}, ${input.searchCap ?? null})`;
     return (await this.getProject(id))!;
+  },
+
+  async createSample(input) {
+    const sql = await db();
+    const id = crypto.randomUUID();
+    await sql`INSERT INTO samples (id, owner_id, name, brand) VALUES (${id}, ${input.ownerId}, ${input.name}, ${input.brand})`;
+    return (await this.getSample(id))!;
+  },
+
+  async getSample(id) {
+    const sql = await db();
+    const rows = await sql`SELECT * FROM samples WHERE id = ${id}`;
+    return rows[0] ? rowToSample(rows[0]) : null;
+  },
+
+  async listSamples(ownerId) {
+    const sql = await db();
+    const rows =
+      ownerId === undefined
+        ? await sql`SELECT * FROM samples ORDER BY created_at DESC`
+        : await sql`SELECT * FROM samples WHERE owner_id = ${ownerId} ORDER BY created_at DESC`;
+    return rows.map(rowToSample);
+  },
+
+  async listSampleProjects(sampleId) {
+    const sql = await db();
+    const rows = await sql`SELECT * FROM projects WHERE sample_id = ${sampleId} ORDER BY created_at`;
+    return rows.map(rowToProject);
+  },
+
+  async setProjectSearchCap(projectId, cap) {
+    const sql = await db();
+    await sql`UPDATE projects SET search_cap = ${cap} WHERE id = ${projectId}`;
+  },
+
+  async setPromptRepeats(promptId, repeats) {
+    const sql = await db();
+    await sql`UPDATE prompts SET repeats = ${repeats} WHERE id = ${promptId}`;
+  },
+
+  async getOwnAssets(projectId) {
+    const sql = await db();
+    const rows = await sql`SELECT own_assets FROM projects WHERE id = ${projectId}`;
+    return (rows[0]?.own_assets as string | null | undefined) ?? null;
+  },
+
+  async setOwnAssets(projectId, json) {
+    const sql = await db();
+    await sql`UPDATE projects SET own_assets = ${json} WHERE id = ${projectId}`;
+  },
+
+  async listSearchQueries(runId) {
+    const sql = await db();
+    const rows = await sql`SELECT response_id, queries FROM response_search_queries WHERE run_id = ${runId}`;
+    const out: { responseId: string; queries: string[] }[] = [];
+    for (const r of rows) {
+      try {
+        const q = JSON.parse(r.queries as string);
+        if (Array.isArray(q)) out.push({ responseId: r.response_id as string, queries: q.filter((x): x is string => typeof x === "string") });
+      } catch {
+        // An unreadable row carries no queries.
+      }
+    }
+    return out;
   },
 
   async getDictionary(projectId) {
@@ -1066,18 +1175,30 @@ export const pgStore: Store = {
     // Egress (2026-10-24): the wizard blob is the bulk of a draft row and
     // the list renders only its summary - the projection runs in the
     // database, so the blob never leaves it. Drafts are written by
-    // JSON.stringify, so the ::json cast is safe.
+    // JSON.stringify, so the ::json cast is safe. A Sample category's draft
+    // (2026-12-07) also carries its Sample, so the list can file it there;
+    // every other draft projects exactly as before.
     const rows =
       userId === null
         ? await sql`SELECT id, user_id, brand, category, competitors, audience, prompts, updated_at,
-            CASE WHEN wizard IS NULL THEN NULL ELSE json_build_object(
+            CASE WHEN wizard IS NULL THEN NULL
+              WHEN wizard::json->>'sampleId' IS NULL THEN json_build_object(
               'mode', wizard::json->>'mode', 'step', wizard::json->>'step',
-              'studyName', wizard::json->>'studyName')::text END AS wizard
+              'studyName', wizard::json->>'studyName')::text
+              ELSE json_build_object(
+              'mode', wizard::json->>'mode', 'step', wizard::json->>'step',
+              'studyName', wizard::json->>'studyName',
+              'sampleId', wizard::json->>'sampleId', 'sampleName', wizard::json->>'sampleName')::text END AS wizard
             FROM setup_drafts WHERE user_id IS NULL ORDER BY updated_at DESC`
         : await sql`SELECT id, user_id, brand, category, competitors, audience, prompts, updated_at,
-            CASE WHEN wizard IS NULL THEN NULL ELSE json_build_object(
+            CASE WHEN wizard IS NULL THEN NULL
+              WHEN wizard::json->>'sampleId' IS NULL THEN json_build_object(
               'mode', wizard::json->>'mode', 'step', wizard::json->>'step',
-              'studyName', wizard::json->>'studyName')::text END AS wizard
+              'studyName', wizard::json->>'studyName')::text
+              ELSE json_build_object(
+              'mode', wizard::json->>'mode', 'step', wizard::json->>'step',
+              'studyName', wizard::json->>'studyName',
+              'sampleId', wizard::json->>'sampleId', 'sampleName', wizard::json->>'sampleName')::text END AS wizard
             FROM setup_drafts WHERE user_id = ${userId} ORDER BY updated_at DESC`;
     return rows.map(rowToDraft);
   },
@@ -1161,9 +1282,10 @@ export const pgStore: Store = {
       theme: p.theme,
       intent_id: p.intentId ?? null,
       asker: p.asker ?? null,
+      repeats: p.repeats ?? null,
     }));
     if (rows.length > 0) {
-      await sql`INSERT INTO prompts ${sql(rows, "id", "project_id", "text", "theme", "intent_id", "asker")}`;
+      await sql`INSERT INTO prompts ${sql(rows, "id", "project_id", "text", "theme", "intent_id", "asker", "repeats")}`;
     }
     return this.listPrompts(projectId);
   },
@@ -1198,7 +1320,7 @@ export const pgStore: Store = {
     const sql = await db();
     const rows =
       await sql`SELECT id, project_id, text, theme, intent_id, asker, flagged, flag_reason, suggested_alternatives, retired,
-          staged, replaces, replaced_by
+          staged, replaces, replaced_by, repeats
         FROM prompts WHERE project_id = ${projectId} AND coalesce(staged, 0) = 0 ORDER BY seq`;
     return rows.map((r) => promptRow(r));
   },
@@ -1207,7 +1329,7 @@ export const pgStore: Store = {
     const sql = await db();
     const rows =
       await sql`SELECT id, project_id, text, theme, intent_id, asker, flagged, flag_reason, suggested_alternatives, retired,
-          staged, replaces, replaced_by
+          staged, replaces, replaced_by, repeats
         FROM prompts WHERE project_id = ${projectId} AND staged = 1 AND replaces IS NOT NULL ORDER BY seq`;
     return rows.map((r) => promptRow(r));
   },
@@ -1311,8 +1433,8 @@ export const pgStore: Store = {
     const id = crypto.randomUUID();
     const models =
       input.models && input.models.length > 0 ? input.models : [input.model];
-    await sql`INSERT INTO runs (id, project_id, model, models, repeats, status, pipeline, surfaces)
-      VALUES (${id}, ${input.projectId}, ${models[0]}, ${JSON.stringify(models)}, ${input.repeats}, 'pending', ${input.pipeline ?? "live"}, ${input.surfaces ? JSON.stringify(input.surfaces) : null})`;
+    await sql`INSERT INTO runs (id, project_id, model, models, repeats, status, pipeline, surfaces, search_cap)
+      VALUES (${id}, ${input.projectId}, ${models[0]}, ${JSON.stringify(models)}, ${input.repeats}, 'pending', ${input.pipeline ?? "live"}, ${input.surfaces ? JSON.stringify(input.surfaces) : null}, ${input.searchCap ?? null})`;
     return (await this.getRun(id))!;
   },
 
@@ -1388,6 +1510,11 @@ export const pgStore: Store = {
         ON CONFLICT (run_id, prompt_id, repeat_idx, model) DO NOTHING`;
       if (res.count === 0) return;
       await insertMentions(tx, responseId, input.mentions);
+      if (input.searchQueries && input.searchQueries.length > 0) {
+        await tx`INSERT INTO response_search_queries (response_id, run_id, queries)
+          VALUES (${responseId}, ${input.runId}, ${JSON.stringify(input.searchQueries)})
+          ON CONFLICT (response_id) DO UPDATE SET queries = EXCLUDED.queries`;
+      }
     });
   },
 
@@ -1407,6 +1534,15 @@ export const pgStore: Store = {
       input_tokens = ${input.inputTokens},
       output_tokens = ${input.outputTokens}
       WHERE id = ${responseId}`;
+    if (input.searchQueries !== undefined) {
+      await sql.begin(async (tx) => {
+        await tx`DELETE FROM response_search_queries WHERE response_id = ${responseId}`;
+        if (input.searchQueries && input.searchQueries.length > 0) {
+          await tx`INSERT INTO response_search_queries (response_id, run_id, queries)
+            SELECT id, run_id, ${JSON.stringify(input.searchQueries)} FROM responses WHERE id = ${responseId}`;
+        }
+      });
+    }
   },
 
   async listProjectBrandRows(projectId) {
@@ -1601,6 +1737,7 @@ export const pgStore: Store = {
     await sql.begin(async (tx) => {
       await tx`DELETE FROM mentions WHERE response_id IN (SELECT id FROM responses WHERE run_id = ${runId})`;
       await tx`DELETE FROM answer_codes WHERE run_id = ${runId}`;
+      await tx`DELETE FROM response_search_queries WHERE run_id = ${runId}`;
       await tx`DELETE FROM responses WHERE run_id = ${runId}`;
       await tx`DELETE FROM runs WHERE id = ${runId}`;
     });
@@ -1647,6 +1784,7 @@ export const pgStore: Store = {
         theme: p.theme,
         intent_id: intentRows[i].id,
         asker: p.asker ?? null,
+        repeats: p.repeats ?? null,
       }))
     );
     const reset = input.reset;
@@ -1670,7 +1808,7 @@ export const pgStore: Store = {
         await tx`INSERT INTO intents ${tx(intentRows, "id", "project_id", "stage", "layer", "situation", "angle", "mode", "qtype", "concern", "text")}`;
       }
       if (promptRows.length > 0) {
-        await tx`INSERT INTO prompts ${tx(promptRows, "id", "project_id", "text", "theme", "intent_id", "asker")}`;
+        await tx`INSERT INTO prompts ${tx(promptRows, "id", "project_id", "text", "theme", "intent_id", "asker", "repeats")}`;
       }
     });
   },
@@ -1682,6 +1820,7 @@ export const pgStore: Store = {
         SELECT r.id FROM responses r JOIN runs ru ON ru.id = r.run_id
         WHERE ru.project_id = ${projectId})`;
       await tx`DELETE FROM answer_codes WHERE project_id = ${projectId}`;
+      await tx`DELETE FROM response_search_queries WHERE run_id IN (SELECT id FROM runs WHERE project_id = ${projectId})`;
       await tx`DELETE FROM responses WHERE run_id IN (SELECT id FROM runs WHERE project_id = ${projectId})`;
       await tx`DELETE FROM runs WHERE project_id = ${projectId}`;
       await tx`DELETE FROM prompts WHERE project_id = ${projectId}`;

@@ -2,7 +2,7 @@ import { NextResponse } from "next/server";
 import { store } from "@/lib/store";
 import { authEnabled, isStaff, requireAuth, requireProject } from "@/lib/auth";
 import { engineDisplayLabel, getEngine, vendorDisplay } from "@/lib/engine/providers";
-import { promptsForRun, runCarries, worryPromptIds } from "@/lib/engine/surfaces";
+import { plannedAnswersPerEngine, promptsForRun, runCarries, worryPromptIds } from "@/lib/engine/surfaces";
 import { matchupPromptsNotAsked, parseMatchupQueue } from "@/lib/engine/matchups";
 import type { Run } from "@/lib/types";
 
@@ -96,8 +96,14 @@ export async function GET(
       // While collecting, the wave's own question set; once collected, what
       // was actually asked (a later battery edit must not rewrite history).
       // A matchup that went live after this wave was created is not counted.
-      const planned = promptsForRun(run, prompts, intents, matchupPromptsNotAsked(run, queue)).length;
-      const asked = Math.round(Math.max(0, ...Object.values(byModel)) / repeats);
+      const plannedPrompts = promptsForRun(run, prompts, intents, matchupPromptsNotAsked(run, queue));
+      const planned = plannedPrompts.length;
+      // Answers per engine / repeats = questions asked - exact when every
+      // prompt is asked run.repeats times; with per-prompt repeat counts (a
+      // Scan's short terms) the planned count is the honest number.
+      const ownRepeats = plannedPrompts.some((p) => p.repeats != null);
+      const perEngine = ownRepeats ? plannedAnswersPerEngine(plannedPrompts, run) : 0;
+      const asked = ownRepeats ? planned : Math.round(Math.max(0, ...Object.values(byModel)) / repeats);
       const questions = finished && asked > 0 ? asked : planned;
       const byCompany = new Map<string, string[]>();
       const shortfalls: WaveRow["shortfalls"] = [];
@@ -109,7 +115,9 @@ export async function GET(
         // "free tier + search" beside the "ChatGPT:" heading.
         const short = name.startsWith(company) ? name.slice(company.length).replace(/[()]/g, "").trim() : "";
         byCompany.set(company, [...(byCompany.get(company) ?? []), short || name]);
-        const got = Math.round((byModel[m] ?? 0) / repeats);
+        const got = ownRepeats && perEngine > 0
+          ? Math.round(((byModel[m] ?? 0) * planned) / perEngine)
+          : Math.round((byModel[m] ?? 0) / repeats);
         if (finished && questions > 0 && got < questions) shortfalls.push({ name, answered: got });
       }
       const state: WaveRow["state"] =

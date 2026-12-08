@@ -135,8 +135,10 @@ export function verifyStudy(args: {
       coders: [...new Set(rows.map((r) => r.coder_model).filter((c): c is string => Boolean(c)))],
     };
   });
-  const activePrompts = prompts.filter((p) => !p.retired).length;
-  const expectedPerEngine = activePrompts * run.repeats;
+  // A prompt's own repeat count when set, else the run's (surfaces.promptRepeats, inlined to keep this module pure).
+  const expectedPerEngine = prompts
+    .filter((p) => !p.retired)
+    .reduce((n, p) => n + (p.repeats != null && p.repeats >= 1 ? Math.floor(p.repeats) : run.repeats), 0);
   const counts = new Set(engineHealth.map((e) => e.stored));
   const balanced = counts.size <= 1;
 

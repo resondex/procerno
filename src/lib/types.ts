@@ -123,7 +123,40 @@ export interface Project {
    * Archived trackers keep every run and answer, drop off the main list,
    * take no scheduled or manual runs, and can be unarchived at any time. */
   archived_at: string | null;
+  /** The product (2026-12-07, SAMPLE / SCAN specs): "tracker" (every
+   * project before this date), "sample" (one category of a Sample - see
+   * Sample below) or "scan" (a flat prompt list with no buyer). */
+  kind: ProjectKind;
+  /** The Sample this project is one category of; null on trackers and
+   * scans. A project with a sample_id is never scheduled and takes one run. */
+  sample_id: string | null;
+  /** How many searches one search-assistant answer may run, chosen at
+   * setup: null = the product default (providers.SEARCH_CAP), 0 = no cap,
+   * N = cap N. Copied to the run at creation (Run.search_cap). */
+  search_cap: number | null;
   created_at: string;
+}
+
+/** Which product a project is (projects.kind). */
+export type ProjectKind = "tracker" | "sample" | "scan";
+
+/** A Sample (2026-12-07, SAMPLE spec): n categories with one buyer each,
+ * read once. Each category is an ordinary project (kind "sample") carrying
+ * this id in projects.sample_id. */
+export interface Sample {
+  id: string;
+  owner_id: string | null;
+  name: string;
+  brand: string;
+  created_at: string;
+}
+
+/** One named piece of the customer's own material a Scan looks for
+ * (projects.own_assets): a display name and every name form that counts
+ * (a report's full and short name). Matched token-bounded, case-blind. */
+export interface OwnAsset {
+  name: string;
+  forms: string[];
 }
 
 /**
@@ -238,6 +271,9 @@ export interface Prompt {
    * replacement: its answers are hidden from every response / code listing
    * (all runs - the replace path is first-wave only). Also retired. */
   replaced_by?: string | null;
+  /** How many times each assistant is asked this prompt (2026-12-07, a
+   * Scan's short terms); null / absent = the run's repeats. */
+  repeats?: number | null;
 }
 
 /** The question check's flag log (2026-11-11): one row per (run, prompt)
@@ -293,6 +329,10 @@ export interface Run {
    * engine/surfaces.ts). null = created before per-surface cadence, which
    * collected every prompt - reads as every surface. */
   surfaces: RunSurface[] | null;
+  /** The search cap this run collects under, copied from the project at
+   * creation: null = the product default (providers.SEARCH_CAP), 0 = no
+   * cap, N = cap N. */
+  search_cap: number | null;
   started_at: string | null;
   completed_at: string | null;
   created_at: string;
@@ -770,7 +810,32 @@ export interface Store {
      * party-column flattening). */
     scenarioJourneys?: string | null;
     instrumentVersion?: number;
+    /** 2026-12-07: omitted = "tracker", the sample id and search cap NULL -
+     * the insert is then byte-identical to the pre-Sample one. */
+    kind?: ProjectKind;
+    sampleId?: string | null;
+    searchCap?: number | null;
   }): Promise<Project>;
+  // --- samples (2026-12-07, SAMPLE spec) ---
+  createSample(input: { ownerId: string | null; name: string; brand: string }): Promise<Sample>;
+  getSample(id: string): Promise<Sample | null>;
+  /** Every Sample when ownerId is omitted; the owner's own otherwise. */
+  listSamples(ownerId?: string): Promise<Sample[]>;
+  /** The category projects of a Sample, oldest first. */
+  listSampleProjects(sampleId: string): Promise<Project[]>;
+  /** projects.search_cap: null = product default, 0 = no cap, N = cap. */
+  setProjectSearchCap(projectId: string, cap: number | null): Promise<void>;
+  /** prompts.repeats: null = the run's repeats. */
+  setPromptRepeats(promptId: string, repeats: number | null): Promise<void>;
+  /** projects.own_assets (2026-12-07, SCAN spec): JSON OwnAsset[]; not part
+   * of the Project payload, like site_owners. null = none entered. */
+  getOwnAssets(projectId: string): Promise<string | null>;
+  setOwnAssets(projectId: string, json: string | null): Promise<void>;
+  /** What each search answer of a run searched for, in order (table
+   * response_search_queries, 2026-12-07). Answers with none stored are
+   * absent. Kept off the responses row so the run revision's row hash of
+   * responses is unchanged for every existing answer. */
+  listSearchQueries(runId: string): Promise<{ responseId: string; queries: string[] }[]>;
   getDictionary(projectId: string): Promise<DictionaryEntry[]>;
   upsertDictionaryEntry(input: {
     id: string | null;
@@ -879,7 +944,7 @@ export interface Store {
           concern?: string | null;
           text: string;
         };
-        prompts: { text: string; theme: PromptTheme; asker?: string | null }[];
+        prompts: { text: string; theme: PromptTheme; asker?: string | null; repeats?: number | null }[];
       }[];
     }
   ): Promise<void>;
@@ -1001,7 +1066,7 @@ export interface Store {
   listIntents(projectId: string): Promise<Intent[]>;
   insertPrompts(
     projectId: string,
-    prompts: { text: string; theme: PromptTheme; intentId?: string | null; asker?: string | null }[]
+    prompts: { text: string; theme: PromptTheme; intentId?: string | null; asker?: string | null; repeats?: number | null }[]
   ): Promise<Prompt[]>;
   /** Every prompt of the project EXCEPT staged replacements (staged = 1). */
   listPrompts(projectId: string): Promise<Prompt[]>;
@@ -1048,6 +1113,9 @@ export interface Store {
     pipeline?: "live" | "batch";
     /** Omitted = NULL (every surface, the pre-cadence behavior). */
     surfaces?: RunSurface[];
+    /** The project's search cap copied onto the run; omitted = NULL (the
+     * product default). */
+    searchCap?: number | null;
   }): Promise<Run>;
   insertRunBatch(input: {
     runId: string;
@@ -1084,6 +1152,9 @@ export interface Store {
     /** Exact per-model extraction usage (coders + focus + adjudicator),
      * vendor-metered; null for answers coded before metering existed. */
     coderUsage?: Record<string, { input: number; output: number }> | null;
+    /** What the assistant searched for, in order (response_search_queries);
+     * null / empty = nothing stored. */
+    searchQueries?: string[] | null;
     text: string;
     mentions: { brand: string; framing: Framing }[];
     coding: Omit<ExtractionResult, "mentions"> | null;
@@ -1108,6 +1179,8 @@ export interface Store {
       searchCount: number | null;
       inputTokens: number | null;
       outputTokens: number | null;
+      /** Replaces the stored search queries when given (empty = none). */
+      searchQueries?: string[] | null;
     }
   ): Promise<void>;
   /** Append one row to the token-spend ledger (see lib/cost_log.ts). */

@@ -28,6 +28,7 @@ import RepertoireSection from "./repertoire_view";
 import ValueSection from "./value_view";
 import ReasonsSection from "./reasons_view";
 import SettledSections from "./settled_view";
+import { useProduct } from "./product_context";
 
 /**
  * Stations - the Analysis home view (RATIFIED 2026-11-01,
@@ -314,9 +315,10 @@ function useBlockMode(scope: string): [BlockMode, (m: BlockMode) => void] {
 }
 
 function ModeToggle({ mode, onMode }: { mode: BlockMode; onMode: (m: BlockMode) => void }) {
+  const { reasons } = useProduct();
   return (
     <div className="flex flex-wrap items-center gap-1 text-[12px]">
-      <span className="mr-0.5 text-ink-3">Reasons and arguments:</span>
+      <span className="mr-0.5 text-ink-3">{reasons ? "Reasons and arguments:" : "Reasons:"}</span>
       {(["summary", "detail"] as BlockMode[]).map((m) => (
         <button
           key={m}
@@ -394,7 +396,13 @@ function LiftLines({ args, sides }: { args: JourneyArgument[]; sides: [string, s
 }
 
 /** The arguments behind the station's verdict, in the Map panel's lift format. */
-function ArgumentsBlock({ s, filtered, mode }: { s: JourneyStation; filtered: boolean; mode: BlockMode }) {
+function ArgumentsBlock(props: { s: JourneyStation; filtered: boolean; mode: BlockMode }) {
+  // The arguments are reason codes: never on a Sample category (product_context).
+  const { reasons } = useProduct();
+  return reasons ? <ArgumentsBlockBody {...props} /> : null;
+}
+
+function ArgumentsBlockBody({ s, filtered, mode }: { s: JourneyStation; filtered: boolean; mode: BlockMode }) {
   const [open, setOpen] = useState(false);
   const lines = s.arguments.slice(0, 4);
   return (
@@ -461,12 +469,15 @@ function ReasonsBlock({
   onOpen: (title: string, label: string, ids: string[]) => void;
 }) {
   const [open, setOpen] = useState(false);
+  const { reasons } = useProduct();
   const allBuyers = filtered && s.unfiltered.includes("reasons");
   if (s.key === "awareness")
     return (
       <div className="card p-5">
         <BlockTitle>The reasons</BlockTitle>
-        <p className="text-[12px] text-ink-3">Awareness answers are coded for the topics they raise, not for reasons behind a pick.</p>
+        <p className="text-[12px] text-ink-3">
+          {reasons ? "Awareness answers are coded for the topics they raise, not for reasons behind a pick." : "Awareness answers carry no reasons behind a pick."}
+        </p>
       </div>
     );
   const copy = REASON_COPY[s.key];

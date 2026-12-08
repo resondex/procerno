@@ -4,6 +4,7 @@ import { useEffect, useMemo, useState } from "react";
 import type { ReasonRow, ReasonTypeKey, ReasonsView } from "@/lib/engine/view_types";
 import { SortTable, Tip, type Col } from "./table";
 import { BaseNote, fmtN, rate, rateCol, typeDetailUrl, useEngineSet, viewQuery } from "./view_parts";
+import { useProduct } from "./product_context";
 
 /**
  * The reasons view (2026-10-27): how often each confirmed reason code is
@@ -24,7 +25,13 @@ const TIP_POOLED =
  * across all buyers drop out. `initialType` opens on one question type (a
  * view key, e.g. criteria_taught). Both absent = exactly today's behavior.
  */
-export default function ReasonsSection({
+/** The codebook's arguments by question type - reason codes, so never on a Sample category (product_context). */
+export default function ReasonsSection(props: Parameters<typeof ReasonsSectionBody>[0]) {
+  const { reasons } = useProduct();
+  return reasons ? <ReasonsSectionBody {...props} /> : null;
+}
+
+function ReasonsSectionBody({
   runId,
   room,
   initialType,

@@ -4,7 +4,7 @@ import { store } from "@/lib/store";
 import { authEnabled, isStaff, requireAuth, requireRun } from "@/lib/auth";
 import { hasOpenBatches, pollRunBatches } from "@/lib/engine/batch";
 import { continueRun } from "@/lib/engine/runner";
-import { promptsForRun } from "@/lib/engine/surfaces";
+import { plannedAnswersPerEngine, promptsForRun } from "@/lib/engine/surfaces";
 import { loadMatchupPromptsNotAsked } from "@/lib/engine/matchups";
 
 /** Per-run throttle for the opportunistic batch poll below (Hobby-plan
@@ -55,11 +55,13 @@ export async function GET(
   ];
   // The run's own prompt set: a skip wave never asks the worries surface,
   // and a matchup that went live after this run was created is not its.
-  const liveCount = promptsForRun(run, prompts, intents, notAsked).length;
+  const live = promptsForRun(run, prompts, intents, notAsked);
+  const liveCount = live.length;
   const models = run.models.length > 0 ? run.models : [run.model];
   // Each engine answers every live prompt once per repeat, so they share one
   // per-engine target. Progress is honest only against that denominator.
-  const perEngineTotal = liveCount * run.repeats;
+  // A prompt's own repeat count (a Scan's short terms) when set, else the run's.
+  const perEngineTotal = plannedAnswersPerEngine(live, run);
   return NextResponse.json({
     run,
     completed,

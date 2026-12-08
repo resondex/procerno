@@ -29,6 +29,11 @@ export const QUESTION_TYPES = [
   "expansion",
   "ecosystem",
   "advocacy",
+  // Scan (2026-12-07): its own question types, never pooled with a tracker's. scan_choice is choice-coded;
+  // scan_find and scan_term are names-only (views.ts).
+  "scan_choice",
+  "scan_find",
+  "scan_term",
 ] as const;
 export type QuestionType = (typeof QUESTION_TYPES)[number];
 
@@ -51,6 +56,9 @@ export function questionTypeOf(stage: string, angle: string | null | undefined):
     case "expansion":
     case "ecosystem":
     case "advocacy":
+    case "scan_choice":
+    case "scan_find":
+    case "scan_term":
       return stage;
     case "comparison":
       return angle === "class" ? "comparison_class" : "comparison_entity";

@@ -1,0 +1,312 @@
+/* eslint-disable @typescript-eslint/no-explicit-any -- a test over store rows and request objects */
+/**
+ * The Sample / Scan foundation (2026-12-07), zero spend: a fresh temporary sqlite store (never the test copy, never
+ * live), every model key blank, no request ever sent. Checks:
+ *
+ *  1. defaults: a project, run and prompt created without the new fields read back as before (kind "tracker", no
+ *     sample, no search cap, no own repeats, no own pieces); the test copy's trackers read the same way;
+ *  2. storage: samples and their categories, the search cap on project and run, per-prompt repeats, own pieces,
+ *     search queries stored with an answer and replaced with it;
+ *  3. search cap request shapes on both vendors, live and batch: the default is byte-identical to the old literal,
+ *     0 leaves the cap out, N sends N;
+ *  4. search queries read from a recorded OpenAI Responses search output, and from Anthropic's documented block
+ *     shape (UNVERIFIED on a real answer);
+ *  5. per-prompt repeats in the batch task list and every planned-answer count;
+ *  6. names-only answers: the schema, the views, the coder skip, the row built from the brands pass, the question
+ *     types and the measure rulebook's legality;
+ *  7. own pieces matched in answer text, searches aimed at an own site;
+ *  8. the Scan structure rules: the five hand edits of 2026-12-07 fail the string readings and the 58 kept wordings
+ *     do not; scan_term is never reworded; tracker stages ignore the new seed argument;
+ *  9. the product-kind predicates, the Sample stage menu, the kind rule, the brand profile request.
+ *
+ *   npx tsx scripts/sample_scan_test.mts     (in scripts/check_all.sh as "samplescan")
+ */
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import assert from "node:assert/strict";
+
+const ROOT = process.cwd();
+const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "procerno-samplescan-"));
+process.env.DATABASE_URL = "";
+process.env.SQLITE_PATH = path.join(tmp, "fresh.db");
+for (const k of ["OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY", "XAI_API_KEY", "PERPLEXITY_API_KEY", "FIREWORKS_API_KEY"]) process.env[k] = "";
+
+const { store } = await import(ROOT + "/src/lib/store/index.ts");
+const sr = await import(ROOT + "/src/lib/engine/search_requests.ts");
+const batch = await import(ROOT + "/src/lib/engine/batch.ts");
+const surfaces = await import(ROOT + "/src/lib/engine/surfaces.ts");
+const views = await import(ROOT + "/src/lib/engine/views.ts");
+const coderPrompts = await import(ROOT + "/src/lib/engine/coder_prompts.ts");
+const namesOnly = await import(ROOT + "/src/lib/engine/names_only.ts");
+const basics = await import(ROOT + "/src/lib/engine/facts/basics.ts");
+const mb = await import(ROOT + "/src/lib/engine/facts/measure_book.ts");
+const own = await import(ROOT + "/src/lib/engine/facts/own_reads.ts");
+const ss = await import(ROOT + "/src/lib/engine/stage_structure.ts");
+const inst = await import(ROOT + "/src/lib/engine/instrument.ts");
+const bc = await import(ROOT + "/src/lib/engine/battery_checks.ts");
+const pk = await import(ROOT + "/src/lib/product_kind.ts");
+const kind = await import(ROOT + "/src/lib/engine/prompt_kind.ts");
+const suggest = await import(ROOT + "/src/lib/engine/suggest.ts");
+const ownAssets = await import(ROOT + "/src/lib/own_assets.ts");
+
+const failures: string[] = [];
+let checks = 0;
+const ok = (label: string, cond: boolean, detail = "") => {
+  checks++;
+  if (!cond) failures.push(`${label}${detail ? ` - ${detail}` : ""}`);
+};
+const same = (label: string, a: unknown, b: unknown) => {
+  checks++;
+  try {
+    assert.deepStrictEqual(a, b);
+  } catch {
+    failures.push(`${label} - got ${JSON.stringify(a)} want ${JSON.stringify(b)}`);
+  }
+};
+
+/* ---------------- 1 + 2: defaults and storage on a fresh store ---------------- */
+const base = { competitors: ["Rival A"], category: "test widgets", audience: null, userId: null, reasonTaxonomy: [], engineSet: ["claude-sonnet-5"] };
+const tracker = await store.createProject({ name: "T", brand: "Brand T", ...base });
+ok("default project kind is tracker", tracker.kind === "tracker", tracker.kind);
+ok("default project has no sample", tracker.sample_id === null);
+ok("default project has no search cap", tracker.search_cap === null);
+ok("default project has no own pieces", (await store.getOwnAssets(tracker.id)) === null);
+const reread = await store.getProject(tracker.id);
+ok("re-read project keeps the defaults", reread?.kind === "tracker" && reread?.sample_id === null && reread?.search_cap === null);
+ok("a tracker is not one-shot", !surfaces.isOneShotProject(tracker));
+ok("a tracker shows reason codes", pk.showsReasonCodes(tracker));
+
+const run0 = await store.createRun({ projectId: tracker.id, model: "claude-sonnet-5", models: ["claude-sonnet-5"], repeats: 2 });
+ok("default run has no search cap", run0.search_cap === null);
+ok("re-read run has no search cap", (await store.getRun(run0.id))?.search_cap === null);
+const [p0] = await store.insertPrompts(tracker.id, [{ text: "Which test widgets should I get?", theme: "discovery" }]);
+ok("default prompt has no own repeats", p0.repeats == null, String(p0.repeats));
+
+// Samples.
+const sample = await store.createSample({ ownerId: null, name: "Sample one", brand: "Brand S" });
+ok("sample created", !!sample.id && sample.name === "Sample one" && sample.brand === "Brand S");
+same("getSample", (await store.getSample(sample.id))?.name, "Sample one");
+ok("listSamples has it", (await store.listSamples()).some((s: any) => s.id === sample.id));
+const cat1 = await store.createProject({ name: "S1", brand: "Brand S", ...base, kind: "sample", sampleId: sample.id });
+const cat2 = await store.createProject({ name: "S2", brand: "Brand S", ...base, category: "other widgets", kind: "sample", sampleId: sample.id });
+same("sample categories in creation order", (await store.listSampleProjects(sample.id)).map((p: any) => p.id), [cat1.id, cat2.id]);
+ok("sample category kind", cat1.kind === "sample" && cat1.sample_id === sample.id);
+ok("a sample category is one-shot", surfaces.isOneShotProject(cat1));
+ok("a sample category hides reason codes", !pk.showsReasonCodes(cat1));
+ok("the tracker list is unaffected by samples", (await store.listSampleProjects(sample.id)).every((p: any) => p.id !== tracker.id));
+
+// Search cap.
+const scan = await store.createProject({ name: "Sc", brand: "Brand Sc", ...base, kind: "scan", searchCap: 0 });
+ok("scan kind and cap 0 stored", scan.kind === "scan" && scan.search_cap === 0);
+ok("a scan is not one-shot", !surfaces.isOneShotProject(scan) && pk.isScanProject(scan));
+await store.setProjectSearchCap(scan.id, 5);
+ok("setProjectSearchCap", (await store.getProject(scan.id))?.search_cap === 5);
+await store.setProjectSearchCap(scan.id, null);
+ok("setProjectSearchCap back to default", (await store.getProject(scan.id))?.search_cap === null);
+const runCap0 = await store.createRun({ projectId: scan.id, model: "claude-sonnet-5-search", models: ["claude-sonnet-5-search"], repeats: 1, searchCap: 0 });
+ok("run search cap 0 stored", runCap0.search_cap === 0 && (await store.getRun(runCap0.id))?.search_cap === 0);
+
+// Per-prompt repeats.
+const [pa, pb] = await store.insertPrompts(scan.id, [
+  { text: "test widgets", theme: "discovery", repeats: 5 },
+  { text: "Where can I find research on test widgets?", theme: "discovery" },
+]);
+ok("prompt repeats stored", pa.repeats === 5 && pb.repeats == null);
+await store.setPromptRepeats(pb.id, 3);
+const listed = await store.listPrompts(scan.id);
+same("setPromptRepeats", listed.map((p: any) => p.repeats).sort(), [3, 5]);
+
+// Own pieces.
+await store.setOwnAssets(scan.id, JSON.stringify([{ name: "Annual Widget Report", forms: ["Widget Report"] }]));
+same("own pieces round trip", ownAssets.parseOwnAssets(await store.getOwnAssets(scan.id)), [{ name: "Annual Widget Report", forms: ["Widget Report"] }]);
+await store.setOwnAssets(scan.id, null);
+ok("own pieces cleared", (await store.getOwnAssets(scan.id)) === null);
+same("own pieces cleaned (dedupe, trim)", ownAssets.cleanOwnAssets([{ name: " A ", forms: ["a", "B", "b"] }, { name: "a", forms: [] }]), [{ name: "A", forms: ["B"] }]);
+same("malformed own pieces read as none", ownAssets.parseOwnAssets("{nope"), []);
+
+// Search queries stored with an answer.
+const resp = { runId: runCap0.id, promptId: pb.id, model: "claude-sonnet-5-search", text: "answer", mentions: [], coding: null } as const;
+await store.insertResponse({ ...resp, repeatIdx: 0, searchQueries: ["first query", "second query"] });
+await store.insertResponse({ ...resp, repeatIdx: 1 });
+const q1 = await store.listSearchQueries(runCap0.id);
+same("queries stored only where given", q1.map((x: any) => x.queries), [["first query", "second query"]]);
+const respId = q1[0].responseId;
+await store.replaceResponseAnswer(respId, { text: "answer 2", finishReason: "end_turn", citations: null, searchCount: 1, inputTokens: 1, outputTokens: 1, searchQueries: ["third"] });
+same("queries replaced with the answer", (await store.listSearchQueries(runCap0.id)).map((x: any) => x.queries), [["third"]]);
+await store.replaceResponseAnswer(respId, { text: "answer 3", finishReason: "end_turn", citations: null, searchCount: 1, inputTokens: 1, outputTokens: 1 });
+same("a replace without queries keeps them", (await store.listSearchQueries(runCap0.id)).map((x: any) => x.queries), [["third"]]);
+
+/* ---------------- 1b: the test copy's trackers read as trackers ---------------- */
+{
+  const Database = (await import("better-sqlite3")).default;
+  const fixture = ROOT + "/data/dashboard_fixture.db";
+  if (fs.existsSync(fixture)) {
+    const h = new Database(fixture, { readonly: true, fileMustExist: true });
+    const cols = (t: string) => new Set((h.prepare(`PRAGMA table_info(${t})`).all() as { name: string }[]).map((c) => c.name));
+    const pc = cols("projects");
+    if (pc.has("kind")) {
+      const bad = h.prepare("SELECT COUNT(*) AS n FROM projects WHERE kind != 'tracker' OR sample_id IS NOT NULL OR search_cap IS NOT NULL OR own_assets IS NOT NULL").get() as { n: number };
+      ok("test copy trackers carry the defaults", bad.n === 0, `${bad.n} rows`);
+    }
+    if (cols("runs").has("search_cap")) ok("test copy runs carry no cap", (h.prepare("SELECT COUNT(*) AS n FROM runs WHERE search_cap IS NOT NULL").get() as { n: number }).n === 0);
+    if (cols("prompts").has("repeats")) ok("test copy prompts carry no own repeats", (h.prepare("SELECT COUNT(*) AS n FROM prompts WHERE repeats IS NOT NULL").get() as { n: number }).n === 0);
+    h.close();
+  }
+}
+
+/* ---------------- 3: search cap request shapes ---------------- */
+same("anthropic tool, default = the old literal", JSON.stringify(sr.anthropicWebSearchTool(null)), JSON.stringify({ type: "web_search_20250305", name: "web_search", max_uses: 3 }));
+same("anthropic tool, undefined = default", sr.anthropicWebSearchTool(undefined), { type: "web_search_20250305", name: "web_search", max_uses: 3 });
+same("anthropic tool, 0 = no cap", sr.anthropicWebSearchTool(0), { type: "web_search_20250305", name: "web_search" });
+same("anthropic tool, 7", sr.anthropicWebSearchTool(7), { type: "web_search_20250305", name: "web_search", max_uses: 7 });
+same("openai body, default = the old literal", JSON.stringify(sr.openaiSearchBody("m", "q", null)), JSON.stringify({ model: "m", input: "q", tools: [{ type: "web_search" }], max_tool_calls: 3 }));
+same("openai body, 0 = no cap", sr.openaiSearchBody("m", "q", 0), { model: "m", input: "q", tools: [{ type: "web_search" }] });
+same("openai body, 7", sr.openaiSearchBody("m", "q", 7).max_tool_calls, 7);
+const oldAnthropicBatch = (model: string, text: string) => ({ model, max_tokens: 8192, messages: [{ role: "user", content: text }], tools: [{ type: "web_search_20250305", name: "web_search", max_uses: 3 }] });
+same("anthropic batch params, default = old", JSON.stringify(batch.anthropicBatchParams({ id: "e", mode: "search" }, "q", null)), JSON.stringify(oldAnthropicBatch("e", "q")));
+same("anthropic batch params, instinct has no tools", batch.anthropicBatchParams({ id: "e", apiModel: "api", mode: "instinct" }, "q", 0), { model: "api", max_tokens: 8192, messages: [{ role: "user", content: "q" }] });
+same("anthropic batch params, 0", batch.anthropicBatchParams({ id: "e", mode: "search" }, "q", 0).tools, [{ type: "web_search_20250305", name: "web_search" }]);
+same("openai batch body, responses default = old", JSON.stringify(batch.openaiBatchBody("m", "/v1/responses", "q", null)), JSON.stringify({ model: "m", input: "q", tools: [{ type: "web_search" }], max_tool_calls: 3 }));
+same("openai batch body, chat unchanged", batch.openaiBatchBody("m", "/v1/chat/completions", "q", 5), { model: "m", messages: [{ role: "user", content: "q" }] });
+same("openai batch body, responses 5", (batch.openaiBatchBody("m", "/v1/responses", "q", 5) as any).max_tool_calls, 5);
+same("effective cap", [sr.effectiveSearchCap(null), sr.effectiveSearchCap(0), sr.effectiveSearchCap(-1), sr.effectiveSearchCap(4.7)], [3, null, null, 4]);
+
+/* ---------------- 4: search query capture ---------------- */
+// Recorded shape: a gpt-5.6-sol-search batch output item (September collection), plus open_page / single-query forms.
+const recorded = [
+  { id: "ws_1", type: "web_search_call", status: "completed", action: { type: "search", queries: ["site:nist.gov log management planning guide", "site:example.com work management"] } },
+  { id: "ws_2", type: "web_search_call", status: "completed", action: { type: "open_page", url: "https://example.com" } },
+  { id: "ws_3", type: "web_search_call", status: "completed", action: { type: "search", query: "single form query" } },
+  { id: "msg", type: "message", content: [] },
+];
+same("openai queries in order", sr.searchQueriesFromResponses(recorded), ["site:nist.gov log management planning guide", "site:example.com work management", "single form query"]);
+same("openai no queries = null", sr.searchQueriesFromResponses([{ type: "message" }]), null);
+same("openai bad output = null", sr.searchQueriesFromResponses("x"), null);
+same("anthropic documented shape (UNVERIFIED on a real answer)", sr.searchQueriesFromAnthropic([
+  { type: "text", text: "..." },
+  { type: "server_tool_use", id: "srvtoolu_1", name: "web_search", input: { query: "first" } },
+  { type: "web_search_tool_result", tool_use_id: "srvtoolu_1", content: [] },
+  { type: "server_tool_use", id: "srvtoolu_2", name: "web_search", input: { query: "second" } },
+]), ["first", "second"]);
+same("anthropic no searches = null", sr.searchQueriesFromAnthropic([{ type: "text", text: "x" }]), null);
+const ext = batch.extractOpenAiResponses({ output: recorded, status: "completed" });
+same("batch extract carries the queries", ext.searchQueries?.length, 3);
+
+/* ---------------- 5: per-prompt repeats in every count ---------------- */
+const run1 = { repeats: 2 };
+same("promptRepeats own / run / bad", [surfaces.promptRepeats({ repeats: 5 }, run1), surfaces.promptRepeats({ repeats: null }, run1), surfaces.promptRepeats({ repeats: 0 }, run1)], [5, 2, 2]);
+same("planned answers per engine", surfaces.plannedAnswersPerEngine([{ repeats: 5 }, { repeats: null }, {}], run1), 9);
+same("planned answers, no own repeats = prompts x repeats", surfaces.plannedAnswersPerEngine([{}, {}, {}], run1), 6);
+{
+  const runB = await store.createRun({ projectId: scan.id, model: "claude-sonnet-5-search", models: ["claude-sonnet-5-search"], repeats: 1, searchCap: 2 });
+  process.env.ANTHROPIC_API_KEY = "not-used-batchable-check-only";
+  const { tasks, searchCap } = await batch.pendingTasks(runB.id);
+  process.env.ANTHROPIC_API_KEY = "";
+  same("batch tasks follow each prompt's repeats (5 + 3)", tasks.length, 8);
+  same("batch task list carries the run's cap", searchCap, 2);
+  same("batch repeat indexes for the term", tasks.filter((t: any) => t.promptId === pa.id).map((t: any) => t.repeatIdx), [0, 1, 2, 3, 4]);
+}
+
+/* ---------------- 6: names-only answers ---------------- */
+same("schemas", ["scan_choice", "scan_find", "scan_term"].map((s) => views.schemaOf(s, "generic")), ["choice", "names", "names"]);
+same("own views, never headline", ["scan_choice", "scan_find", "scan_term"].map((s) => views.viewsOf(s, "generic")), [["scan_choice"], ["scan_find"], ["scan_term"]]);
+same("names schema asks mentions only", views.SCHEMA_FIELDS.names, ["mentions"]);
+ok("every scan view has a station", ["scan_choice", "scan_find", "scan_term"].every((v) => views.STATION_ORDER.includes(views.STATION_OF[v])));
+ok("names-only stages", views.isNamesOnlyStage("scan_find") && views.isNamesOnlyStage("scan_term") && !views.isNamesOnlyStage("scan_choice"));
+const ctx = { brand: "B", codes: [], defs: {}, inputs: {} } as any;
+same("coder skips names-only", coderPrompts.buildCoderRequest({ id: "c", stage: "scan_find", angle: "generic", concern: null } as any, "q", "a", ctx), null);
+const row = namesOnly.namesOnlyRow({ id: "r1", discovery_brands: JSON.stringify(["Brand A", "brand a", "Brand B", " "]) }, { source: "coder:x", run_id: "run", project_id: "p" });
+same("names-only row mentions", row?.mentions, [{ brand: "Brand A", framing: "mentioned", rank: 1 }, { brand: "Brand B", framing: "mentioned", rank: 2 }]);
+ok("names-only row asks nothing else", row !== null && row.schema === "names" && row.outcome === null && row.reasons === null && row.top_pick === null && row.decision_rules === null && row.quote === null);
+same("names-only row waits for the brands pass", namesOnly.namesOnlyRow({ id: "r2", discovery_brands: null }, { source: "s", run_id: "r", project_id: "p" }), null);
+same("names-only row with no brands", namesOnly.namesOnlyRow({ id: "r3", discovery_brands: "[]" }, { source: "s", run_id: "r", project_id: "p" })?.mentions, []);
+{
+  const split = namesOnly.splitNamesOnly(
+    [{ id: "a", prompt_id: "pf" }, { id: "b", prompt_id: "pc" }, { id: "c", prompt_id: "px" }] as any,
+    [{ id: "pf", intent_id: "if" }, { id: "pc", intent_id: "ic" }, { id: "px", intent_id: null }],
+    [{ id: "if", stage: "scan_find" }, { id: "ic", stage: "scan_choice" }]
+  );
+  same("split names-only from coded", [split.namesOnly.map((r: any) => r.id), split.rest.map((r: any) => r.id)], [["a"], ["b", "c"]]);
+}
+same("question types", ["scan_choice", "scan_find", "scan_term"].map((s) => basics.questionTypeOf(s, null)), ["scan_choice", "scan_find", "scan_term"]);
+same("data pools", ["scan_choice", "scan_find", "scan_term"].map((t) => mb.dataPoolOf(t)), ["scan_choice", "scan_find", "scan_term"]);
+same("tracker data pools keep their order", mb.DATA_POOLS.slice(0, 18).map((p: any) => p.key), ["problem", "learning", "what_to_buy", "popular", "criteria", "premium", "h2h", "h2h_class", "switching", "buyers_worries", "value", "customers_worries", "looking_around", "habit", "business_case", "expansion", "ecosystem", "advocacy"]);
+const legal = (id: string, t: string) => mb.MEASURE_BY_ID.get(id)!.legal.includes(t);
+ok("named legal on every scan type", ["scan_choice", "scan_find", "scan_term"].every((t) => legal("named", t) && legal("recommended", t) && legal("answers", t)));
+ok("source measures legal on scan types", ["scan_find", "scan_term"].every((t) => legal("cites_any", t) && legal("cites", t) && legal("cites_site_of", t)));
+ok("picked legal on scan_choice only", legal("picked", "scan_choice") && legal("share_of_picks", "scan_choice") && !legal("picked", "scan_find") && !legal("picked", "scan_term"));
+ok("coded-field measures not legal on names-only", !legal("argues", "scan_find") && !legal("commit_rate", "scan_term"));
+ok("tracker legality unchanged", legal("argues", "discovery") && legal("picked", "discovery") && !legal("picked", "criteria"));
+ok("own-read measures legal on scan types", legal("names_own_piece", "scan_find") && legal("searched_own_site", "scan_term"));
+ok("scan stages are blind", ["scan_choice", "scan_find", "scan_term"].every((s) => bc.BLIND_STAGES.has(s)));
+
+/* ---------------- 7: own pieces and own-site searches ---------------- */
+const assets = [{ name: "Annual Widget Report", forms: ["Widget Report", "AWR"] }, { name: "Widget Index", forms: [] }];
+same("pieces named, any form, case-blind", own.piecesNamedIn("See the widget report from last year (awr).", assets), ["Annual Widget Report"]);
+same("a trailing plural s counts", own.piecesNamedIn("The Widget Indexs and AWRs", assets), ["Annual Widget Report", "Widget Index"]);
+same("token-bounded: no partial match", own.piecesNamedIn("A widgetindex, an awry plan", assets), []);
+ok("site: filter on an own site", own.searchedOwnSite(["site:learn.example.com setup guide"], ["example.com"]));
+ok("site: filter on another site", !own.searchedOwnSite(["site:other.com widget guide"], ["example.com"]));
+ok("query naming the own site's main label", own.searchedOwnSite(["example widget pricing"], ["example.com"]));
+ok("label as part of a word is not the site", !own.searchedOwnSite(["examples of widget pricing"], ["example.com"]));
+ok("no own sites, no own searches", !own.searchedOwnSite(["site:example.com"], []));
+same("nothing to read = null", own.computeOwnReads([{ id: "a", text: "x", queries: null }], [], ["example.com"]), null);
+{
+  const r = own.computeOwnReads([{ id: "a", text: "Widget Index", queries: ["site:example.com x"] }, { id: "b", text: "none", queries: null }], assets, ["example.com"])!;
+  same("own reads", [r.pieces?.get("a"), r.pieces?.get("b"), r.searched.get("a"), r.searched.has("b")], [["Widget Index"], [], true, false]);
+}
+
+/* ---------------- 8: Scan structure rules ---------------- */
+const findCell = { stage: "scan_find", angle: "generic" };
+ok("scan_find has a structure", ss.stageStructure(findCell, "B")?.properties.length === 5);
+ok("scan_choice has a structure", (ss.stageStructure({ stage: "scan_choice", angle: "generic" }, "B")?.properties.length ?? 0) > 0);
+ok("scan_term has no structure", ss.stageStructure({ stage: "scan_term", angle: "generic" }, "B") === null);
+ok("structure text names no brand", !JSON.stringify(ss.stageStructure(findCell, "Zzbrand")).includes("Zzbrand"));
+const fx = JSON.parse(fs.readFileSync(ROOT + "/scripts/fixtures/scan_find_wordings_2026-12-07.json", "utf8")) as { seed: string; kept: string[]; edited: string[] }[];
+let edits = 0, caught = 0, kept = 0;
+const falsePos: string[] = [];
+for (const c of fx) {
+  for (const t of c.edited) { edits++; if (ss.structureStringFail(findCell, t, c.seed)?.clear) caught++; }
+  for (const t of c.kept) { kept++; if (ss.structureStringFail(findCell, t, c.seed)) falsePos.push(t); }
+}
+same("the five hand edits", edits, 5);
+same("every hand edit fails a string reading", caught, 5);
+ok("no kept wording fails", falsePos.length === 0, falsePos.join(" | "));
+same("kept wordings read", kept, 63);
+ok("no seed, no Scan reading", ss.structureStringFail(findCell, "What's a solid source for research?") === null);
+{
+  const cmp = { stage: "comparison", angle: "Rival" };
+  const t1 = "Would you pick Brand or Rival, or the other way around?";
+  const t2 = "Which would you pick, Brand or Rival?";
+  same("tracker stage ignores the seed argument", [ss.structureStringFail(cmp, t1, "seed"), ss.structureStringFail(cmp, t2, "seed")], [ss.structureStringFail(cmp, t1), ss.structureStringFail(cmp, t2)]);
+}
+ok("scan keep notes", typeof inst.STAGE_KEEP.scan_find === "string" && typeof inst.STAGE_KEEP.scan_choice === "string" && inst.STAGE_KEEP.scan_term === undefined);
+ok("short terms are never reworded", inst.UNREWORDED_STAGES.has("scan_term"));
+{
+  const got = await inst.generatePhrasings({ brand: "B", category: "test widgets", competitors: [], audience: null, base: inst.SCAN_BASE, scenarios: [], cells: [{ stage: "scan_term", situation: null, angle: "generic", text: "test widgets" }], count: 10 });
+  same("a short-term-only set returns empty with no call", got, [[]]);
+}
+
+/* ---------------- 9: predicates, menu, kind rule, profile request ---------------- */
+{
+  const menu = pk.stageMenuFor(cat1, [{ key: "discovery" }, { key: "criteria" }, { key: "use_case" }]);
+  same("sample menu leaves out What to look for", [menu.offered.map((s: any) => s.key), menu.leftOut.map((s: any) => s.key)], [["discovery", "use_case"], ["criteria"]]);
+  ok("left-out line given", menu.leftOut[0]?.why.length > 0);
+  same("tracker menu unchanged", pk.stageMenuFor(tracker, [{ key: "criteria" }]).offered.map((s: any) => s.key), ["criteria"]);
+}
+const seeds = fx.map((c) => c.seed);
+ok("kind rule: every 'where can I find' seed is a find", seeds.every((s) => kind.kindByRule(s) === "scan_find"), seeds.filter((s) => kind.kindByRule(s) !== "scan_find").join(" | "));
+same("kind rule: a short term", kind.kindByRule("enterprise ai platforms"), "scan_term");
+same("kind rule: asks what to get", kind.kindByRule("Which enterprise AI platforms should I look at?"), "scan_choice");
+same("kind rule: undecided goes to the model", kind.kindByRule("Tell me about the history of widgets and their uses"), null);
+same("profile request, no category = the brand alone", suggest.brandProfileUserContent("Brand T", null), "Brand T");
+ok("profile request with category names it", suggest.brandProfileUserContent("Brand T", "test widgets").includes("test widgets"));
+
+fs.rmSync(tmp, { recursive: true, force: true });
+if (failures.length) {
+  console.log(`FAIL ${failures.length} of ${checks} checks:`);
+  for (const f of failures) console.log("  - " + f);
+  process.exit(1);
+}
+console.log(`PASS sample/scan foundation: ${checks} checks`);

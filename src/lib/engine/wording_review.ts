@@ -7,6 +7,7 @@ import { purgeRunRevision } from "./run_revision";
 import { dashboardRun } from "./prompt_health";
 import { foldWording, repeatsWording, suggestReplacement } from "./wording_fix";
 import { preflightDead } from "./run_notes";
+import { promptRepeats } from "./surfaces";
 import type { Project, Prompt, PromptFlagRow, Run } from "../types";
 
 /**
@@ -91,19 +92,21 @@ function panelOf(run: Run): string[] {
  * skipped. Returns the answers stored for the wording after the pass. */
 export async function collectStaged(run: Run, staged: Prompt, deadline: number): Promise<{ stored: number; expected: number }> {
   const engines = panelOf(run);
-  const expected = engines.length * run.repeats;
+  // A staged wording asks its own repeat count when set (none do today), else the run's.
+  const reps = promptRepeats(staged, run);
+  const expected = engines.length * reps;
   const done = new Set(
     (await store.listResponseMetaForPrompts(run.id, [staged.id])).map((r) => `${r.repeat_idx}:${r.model}`)
   );
   const tasks: { repeat: number; model: string }[] = [];
-  for (let r = 0; r < run.repeats; r++) for (const m of engines) if (!done.has(`${r}:${m}`)) tasks.push({ repeat: r, model: m });
+  for (let r = 0; r < reps; r++) for (const m of engines) if (!done.has(`${r}:${m}`)) tasks.push({ repeat: r, model: m });
   let cursor = 0;
   const worker = async () => {
     while (cursor < tasks.length && Date.now() < deadline) {
       const t = tasks[cursor++];
       try {
         const res = await withCostContext({ purpose: "run:answer", projectId: run.project_id, runId: run.id }, () =>
-          completeWithEngine(t.model, staged.text)
+          completeWithEngine(t.model, staged.text, { searchCap: run.search_cap })
         );
         if (!res.text.trim()) throw new Error("empty answer");
         await store.insertResponse({
@@ -115,6 +118,7 @@ export async function collectStaged(run: Run, staged: Prompt, deadline: number):
           citations: res.citations,
           coderModel: null,
           searchCount: res.searchCount,
+          searchQueries: res.searchQueries,
           inputTokens: res.usage.input,
           outputTokens: res.usage.output,
           text: res.text,
@@ -247,7 +251,7 @@ export async function stagedReady(project: Project, run: Run, flag: PromptFlagRo
   const staged = (await store.listStagedPrompts(project.id)).find((p) => p.id === flag.staged_prompt_id);
   if (!staged || foldWording(staged.text) !== foldWording(flag.suggested_text)) return false;
   const meta = await store.listResponseMetaForPrompts(run.id, [staged.id]);
-  if (meta.length < panelOf(run).length * run.repeats || meta.length === 0) return false;
+  if (meta.length < panelOf(run).length * promptRepeats(staged, run) || meta.length === 0) return false;
   if (process.env.RUN_COLLECT_ONLY) return true;
   const { source } = await waveSource(project.id);
   const coded = new Set(await store.listAnswerCodeIds(run.id, source));

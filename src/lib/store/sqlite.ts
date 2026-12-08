@@ -18,6 +18,7 @@ import type {
   ResponseMetaRow,
   ResponseStatsRow,
   MentionRow,
+  Sample,
   SetupDraft,
   Store,
 } from "../types";
@@ -561,6 +562,39 @@ function createDb(): Database.Database {
   if (!runCols.some((c) => c.name === "surfaces")) {
     db.exec("ALTER TABLE runs ADD COLUMN surfaces TEXT");
   }
+  // Sample / Scan foundation (2026-12-07): every column defaults to the
+  // tracker behaviour (kind 'tracker', NULL = product default / none).
+  if (!runCols.some((c) => c.name === "search_cap")) {
+    db.exec("ALTER TABLE runs ADD COLUMN search_cap INTEGER");
+  }
+  const projColsSS = db.prepare("PRAGMA table_info(projects)").all() as { name: string }[];
+  for (const [col, ddl] of [
+    ["kind", "TEXT NOT NULL DEFAULT 'tracker'"],
+    ["sample_id", "TEXT"],
+    ["search_cap", "INTEGER"],
+    ["own_assets", "TEXT"],
+  ] as const) {
+    if (!projColsSS.some((c) => c.name === col)) db.exec(`ALTER TABLE projects ADD COLUMN ${col} ${ddl}`);
+  }
+  const promptColsSS = db.prepare("PRAGMA table_info(prompts)").all() as { name: string }[];
+  if (!promptColsSS.some((c) => c.name === "repeats")) {
+    db.exec("ALTER TABLE prompts ADD COLUMN repeats INTEGER");
+  }
+  db.exec(`CREATE TABLE IF NOT EXISTS samples (
+    id TEXT PRIMARY KEY,
+    owner_id TEXT,
+    name TEXT NOT NULL,
+    brand TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+  )`);
+  // What a search answer searched for (2026-12-07): its own table, not a
+  // responses column, so no existing answer row changes.
+  db.exec(`CREATE TABLE IF NOT EXISTS response_search_queries (
+    response_id TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL,
+    queries TEXT NOT NULL
+  )`);
+  db.exec("CREATE INDEX IF NOT EXISTS idx_response_search_queries_run ON response_search_queries(run_id)");
   db.exec(
     "INSERT OR IGNORE INTO staff_users (email) VALUES ('tyler@resondex.com')"
   );
@@ -586,6 +620,7 @@ function parseRun(row: Record<string, unknown>): Run {
     models: models.length > 0 ? models : [row.model as string],
     pipeline: (row.pipeline as Run["pipeline"]) ?? "live",
     surfaces: parseSurfaces(row.surfaces),
+    search_cap: (row.search_cap as number | null | undefined) ?? null,
   };
 }
 
@@ -656,6 +691,9 @@ function parseProject(row: ProjectRaw): Project {
       (row as unknown as { codes_source?: string | null }).codes_source ?? null,
     archived_at:
       (row as unknown as { archived_at?: string | null }).archived_at ?? null,
+    kind: ((row as unknown as { kind?: Project["kind"] | null }).kind ?? "tracker") as Project["kind"],
+    sample_id: (row as unknown as { sample_id?: string | null }).sample_id ?? null,
+    search_cap: (row as unknown as { search_cap?: number | null }).search_cap ?? null,
   };
 }
 
@@ -704,13 +742,22 @@ function writeMentions(
   });
 }
 
+/** prompts.repeats (2026-12-07) rides a prompt only when set, so a prompt with no own count is byte-identical to
+ * before in every payload that carries it (SELECT * returns the column as null). */
+function withOwnRepeats<T extends { repeats?: number | null }>(p: T): T {
+  if (p.repeats != null) return p;
+  const { repeats: _drop, ...rest } = p;
+  void _drop;
+  return rest as T;
+}
+
 export const sqliteStore: Store = {
   async createProject(input) {
     const id = crypto.randomUUID();
     getDb()
       .prepare(
-        `INSERT INTO projects (id, name, brand, competitors, category, audience, user_id, reason_taxonomy, engine_set, moderators, scenario_journeys, instrument_version)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        `INSERT INTO projects (id, name, brand, competitors, category, audience, user_id, reason_taxonomy, engine_set, moderators, scenario_journeys, instrument_version, kind, sample_id, search_cap)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         id,
@@ -724,9 +771,75 @@ export const sqliteStore: Store = {
         JSON.stringify(input.engineSet),
         input.moderators ?? null,
         input.scenarioJourneys ?? null,
-        input.instrumentVersion ?? 0
+        input.instrumentVersion ?? 0,
+        input.kind ?? "tracker",
+        input.sampleId ?? null,
+        input.searchCap ?? null
       );
     return (await this.getProject(id))!;
+  },
+
+  async createSample(input) {
+    const id = crypto.randomUUID();
+    getDb()
+      .prepare("INSERT INTO samples (id, owner_id, name, brand) VALUES (?, ?, ?, ?)")
+      .run(id, input.ownerId, input.name, input.brand);
+    return (await this.getSample(id))!;
+  },
+
+  async getSample(id) {
+    const row = getDb().prepare("SELECT * FROM samples WHERE id = ?").get(id) as Sample | undefined;
+    return row ?? null;
+  },
+
+  async listSamples(ownerId) {
+    const db = getDb();
+    return (ownerId === undefined
+      ? db.prepare("SELECT * FROM samples ORDER BY created_at DESC, rowid DESC").all()
+      : db.prepare("SELECT * FROM samples WHERE owner_id = ? ORDER BY created_at DESC, rowid DESC").all(ownerId)) as Sample[];
+  },
+
+  async listSampleProjects(sampleId) {
+    return (
+      getDb()
+        .prepare("SELECT * FROM projects WHERE sample_id = ? ORDER BY created_at, rowid")
+        .all(sampleId) as ProjectRaw[]
+    ).map(parseProject);
+  },
+
+  async setProjectSearchCap(projectId, cap) {
+    getDb().prepare("UPDATE projects SET search_cap = ? WHERE id = ?").run(cap, projectId);
+  },
+
+  async setPromptRepeats(promptId, repeats) {
+    getDb().prepare("UPDATE prompts SET repeats = ? WHERE id = ?").run(repeats, promptId);
+  },
+
+  async getOwnAssets(projectId) {
+    const row = getDb().prepare("SELECT own_assets FROM projects WHERE id = ?").get(projectId) as
+      | { own_assets: string | null }
+      | undefined;
+    return row?.own_assets ?? null;
+  },
+
+  async setOwnAssets(projectId, json) {
+    getDb().prepare("UPDATE projects SET own_assets = ? WHERE id = ?").run(json, projectId);
+  },
+
+  async listSearchQueries(runId) {
+    const rows = getDb()
+      .prepare("SELECT response_id, queries FROM response_search_queries WHERE run_id = ?")
+      .all(runId) as { response_id: string; queries: string }[];
+    const out: { responseId: string; queries: string[] }[] = [];
+    for (const r of rows) {
+      try {
+        const q = JSON.parse(r.queries);
+        if (Array.isArray(q)) out.push({ responseId: r.response_id, queries: q.filter((x): x is string => typeof x === "string") });
+      } catch {
+        // An unreadable row carries no queries.
+      }
+    }
+    return out;
   },
 
   async getDictionary(projectId) {
@@ -1214,11 +1327,17 @@ export const sqliteStore: Store = {
 
   async listSetupDraftMeta(userId) {
     // Same projection as Postgres: the wizard blob reduced in the database
-    // to the summary the list renders.
+    // to the summary the list renders (plus its Sample, for a Sample
+    // category's draft only - 2026-12-07).
     const cols = `id, user_id, brand, category, competitors, audience, prompts, updated_at,
-      CASE WHEN wizard IS NULL THEN NULL ELSE json_object(
+      CASE WHEN wizard IS NULL THEN NULL
+        WHEN json_extract(wizard, '$.sampleId') IS NULL THEN json_object(
         'mode', json_extract(wizard, '$.mode'), 'step', json_extract(wizard, '$.step'),
-        'studyName', json_extract(wizard, '$.studyName')) END AS wizard`;
+        'studyName', json_extract(wizard, '$.studyName'))
+        ELSE json_object(
+        'mode', json_extract(wizard, '$.mode'), 'step', json_extract(wizard, '$.step'),
+        'studyName', json_extract(wizard, '$.studyName'),
+        'sampleId', json_extract(wizard, '$.sampleId'), 'sampleName', json_extract(wizard, '$.sampleName')) END AS wizard`;
     const rows = (
       userId === null
         ? getDb()
@@ -1319,11 +1438,11 @@ export const sqliteStore: Store = {
   async insertPrompts(projectId, prompts) {
     const db = getDb();
     const stmt = db.prepare(
-      "INSERT INTO prompts (id, project_id, text, theme, intent_id, asker) VALUES (?, ?, ?, ?, ?, ?)"
+      "INSERT INTO prompts (id, project_id, text, theme, intent_id, asker, repeats) VALUES (?, ?, ?, ?, ?, ?, ?)"
     );
     const insertAll = db.transaction(() => {
       for (const p of prompts) {
-        stmt.run(crypto.randomUUID(), projectId, p.text, p.theme, p.intentId ?? null, p.asker ?? null);
+        stmt.run(crypto.randomUUID(), projectId, p.text, p.theme, p.intentId ?? null, p.asker ?? null, p.repeats ?? null);
       }
     });
     insertAll();
@@ -1356,7 +1475,7 @@ export const sqliteStore: Store = {
       .all(projectId) as (Omit<Prompt, "suggested_alternatives"> & {
       suggested_alternatives: string;
     })[];
-    return rows.map((r) => ({
+    return rows.map((r) => withOwnRepeats({
       ...r,
       suggested_alternatives: JSON.parse(r.suggested_alternatives ?? "[]"),
     }));
@@ -1366,7 +1485,7 @@ export const sqliteStore: Store = {
     const rows = getDb()
       .prepare("SELECT * FROM prompts WHERE project_id = ? AND staged = 1 AND replaces IS NOT NULL ORDER BY rowid")
       .all(projectId) as (Omit<Prompt, "suggested_alternatives"> & { suggested_alternatives: string })[];
-    return rows.map((r) => ({ ...r, suggested_alternatives: JSON.parse(r.suggested_alternatives ?? "[]") }));
+    return rows.map((r) => withOwnRepeats({ ...r, suggested_alternatives: JSON.parse(r.suggested_alternatives ?? "[]") }));
   },
 
   async insertStagedPrompt(projectId, p) {
@@ -1500,8 +1619,8 @@ export const sqliteStore: Store = {
     const id = crypto.randomUUID();
     getDb()
       .prepare(
-        `INSERT INTO runs (id, project_id, model, models, repeats, status, pipeline, surfaces)
-         VALUES (?, ?, ?, ?, ?, 'pending', ?, ?)`
+        `INSERT INTO runs (id, project_id, model, models, repeats, status, pipeline, surfaces, search_cap)
+         VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, ?)`
       )
       .run(
         id,
@@ -1512,7 +1631,8 @@ export const sqliteStore: Store = {
         ),
         input.repeats,
         input.pipeline ?? "live",
-        input.surfaces ? JSON.stringify(input.surfaces) : null
+        input.surfaces ? JSON.stringify(input.surfaces) : null,
+        input.searchCap ?? null
       );
     return (await this.getRun(id))!;
   },
@@ -1601,6 +1721,10 @@ export const sqliteStore: Store = {
         .run(...cols.map((k) => row[k]));
       if (info.changes === 0) return;
       writeMentions(db, responseId, input.mentions);
+      if (input.searchQueries && input.searchQueries.length > 0) {
+        db.prepare("INSERT OR REPLACE INTO response_search_queries (response_id, run_id, queries) VALUES (?, ?, ?)")
+          .run(responseId, input.runId, JSON.stringify(input.searchQueries));
+      }
     });
     insertAll();
   },
@@ -1627,6 +1751,14 @@ export const sqliteStore: Store = {
         input.outputTokens,
         responseId
       );
+    if (input.searchQueries !== undefined) {
+      const db = getDb();
+      db.prepare("DELETE FROM response_search_queries WHERE response_id = ?").run(responseId);
+      if (input.searchQueries && input.searchQueries.length > 0) {
+        const run = db.prepare("SELECT run_id FROM responses WHERE id = ?").get(responseId) as { run_id: string } | undefined;
+        if (run) db.prepare("INSERT INTO response_search_queries (response_id, run_id, queries) VALUES (?, ?, ?)").run(responseId, run.run_id, JSON.stringify(input.searchQueries));
+      }
+    }
   },
 
   async listProjectBrandRows(projectId) {
@@ -1850,6 +1982,7 @@ export const sqliteStore: Store = {
         "DELETE FROM mentions WHERE response_id IN (SELECT id FROM responses WHERE run_id = ?)"
       ).run(runId);
       db.prepare("DELETE FROM answer_codes WHERE run_id = ?").run(runId);
+      db.prepare("DELETE FROM response_search_queries WHERE run_id = ?").run(runId);
       db.prepare("DELETE FROM responses WHERE run_id = ?").run(runId);
       db.prepare("DELETE FROM runs WHERE id = ?").run(runId);
     });
@@ -1882,7 +2015,7 @@ export const sqliteStore: Store = {
       "INSERT INTO intents (id, project_id, stage, layer, situation, angle, mode, qtype, concern, text) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
     );
     const insPrompt = db.prepare(
-      "INSERT INTO prompts (id, project_id, text, theme, intent_id, asker) VALUES (?, ?, ?, ?, ?, ?)"
+      "INSERT INTO prompts (id, project_id, text, theme, intent_id, asker, repeats) VALUES (?, ?, ?, ?, ?, ?, ?)"
     );
     const reset = input.reset;
     const write = db.transaction(() => {
@@ -1906,7 +2039,7 @@ export const sqliteStore: Store = {
         const i = c.intent;
         insIntent.run(intentId, projectId, i.stage, i.layer, i.situation, i.angle, i.mode ?? null, i.qtype ?? null, i.concern ?? null, i.text);
         for (const p of c.prompts) {
-          insPrompt.run(crypto.randomUUID(), projectId, p.text, p.theme, intentId, p.asker ?? null);
+          insPrompt.run(crypto.randomUUID(), projectId, p.text, p.theme, intentId, p.asker ?? null, p.repeats ?? null);
         }
       }
     });
@@ -1922,6 +2055,9 @@ export const sqliteStore: Store = {
            WHERE ru.project_id = ?)`
       ).run(projectId);
       db.prepare("DELETE FROM answer_codes WHERE project_id = ?").run(projectId);
+      db.prepare(
+        "DELETE FROM response_search_queries WHERE run_id IN (SELECT id FROM runs WHERE project_id = ?)"
+      ).run(projectId);
       db.prepare(
         "DELETE FROM responses WHERE run_id IN (SELECT id FROM runs WHERE project_id = ?)"
       ).run(projectId);

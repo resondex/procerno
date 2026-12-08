@@ -26,7 +26,7 @@ const mostOfLost = (st: import("./stat_registry").Stat | undefined) => {
 import { COMMON_WORDS } from "./everyday_words";
 import { condLabel } from "./panel_text";
 import { isDefaultCondition } from "./condition_groups";
-import { cell, checkRequest, loadViewData, requestOf, sameRequest, VIEW_CACHE_MS, viewCacheOff, type RateCell, type ViewData, type ViewRequest } from "./view_data";
+import { cell, checkRequest, loadViewData, reasonCodesStamp, requestOf, sameRequest, VIEW_CACHE_MS, viewCacheOff, type RateCell, type ViewData, type ViewRequest } from "./view_data";
 import { viewsOf } from "./views";
 import type { AnalysisMapView, Position } from "./analysis_types";
 import {
@@ -2727,7 +2727,9 @@ function jobsFrame(c: Ctx): BriefSection[] {
       // commit lines). A rival reads its own card inside that cell, which sets it against the tracker alone ("when it
       // picks <tracker>"); a cell that shows no two-sided block for a rival subject says nothing here.
       const roomId = `chooses:open:${norm(r.room)}`;
-      if (c.map.positions[roomId]) {
+      // No codebook reasons (a Sample category, SAMPLE spec section 6): every line below says what wins, which is
+      // an argument read - none is written. A tracker always carries argument codes, so its text is unchanged.
+      if (c.argCodes.length > 0 && c.map.positions[roomId]) {
         const mineK = roomK(st.mine);
         // The other side: every other in-category pick for the tracker; the tracker's own picks for a rival (its card).
         const othersK = c.isTarget ? roomFirm(r) - mineK : roomK(roomBrand(r, c.target.key)?.share);
@@ -3761,7 +3763,7 @@ export async function computeBriefCached(run: Run, project: Project, request: Br
     store.getSetupDecision(project.id),
   ]);
   if (!source) return null;
-  const extras = [setupDecision, `ctx:${CONTEXT_JUDGE_VERSION}:${CONTEXT_JUDGE_MODEL}`, `resolve:${RESOLVE_VERSION}`];
+  const extras = [setupDecision, `ctx:${CONTEXT_JUDGE_VERSION}:${CONTEXT_JUDGE_MODEL}`, `resolve:${RESOLVE_VERSION}`, ...reasonCodesStamp(project)];
   const projectHash = createHash("sha256")
     // The category rides the key, as in cachedView (a category edit changes the Brief's wording).
     .update(JSON.stringify([project.brand, project.category, project.competitors, project.engine_set, ...extras]))

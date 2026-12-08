@@ -11,6 +11,8 @@ const schema = z.object({
   /** Grid-mode setup wants the profile only — the decision grid replaces the
    * classic battery, so drafting one here would waste the slowest call. */
   skipBattery: z.boolean().optional(),
+  /** 2026-12-07 (Sample): read the brand within this category. Absent = unchanged. */
+  category: z.string().trim().min(1).max(120).optional(),
 });
 
 export const maxDuration = 120;
@@ -36,7 +38,7 @@ export async function POST(req: Request) {
   }
   const brand = parsed.data.brand;
   try {
-    const profile = await getBrandProfile(brand);
+    const profile = await getBrandProfile(brand, parsed.data.category ? { category: parsed.data.category } : {});
     if (parsed.data.skipBattery) {
       return NextResponse.json({ profile, prompts: null });
     }

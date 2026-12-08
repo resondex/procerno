@@ -5,6 +5,7 @@ import type { ReactNode } from "react";
 import type { Dossier } from "@/lib/engine/dossiers";
 import type { CurrentMatchup, MatchupEntry } from "@/lib/engine/matchups";
 import { T } from "./type_scale";
+import { useProduct } from "./product_context";
 
 /**
  * "Ask this matchup" (2026-11-13, the ratified prototype's gapBox /
@@ -39,8 +40,10 @@ const pctNum = (s?: string | null) => (s ? parseFloat(s.replace(/[^0-9.]/g, ""))
 export function MatchupProvider({ projectId, dossiers, children }: { projectId?: string; dossiers: Dossier[]; children: ReactNode }) {
   const [state, setState] = useState<State | null>(null);
   const [chooser, setChooser] = useState<{ key: string; name: string } | null>(null);
+  // A Sample category is collected once: there is no next collection to queue a matchup for.
+  const { oneShot } = useProduct();
   useEffect(() => {
-    if (!projectId) return;
+    if (!projectId || oneShot) return;
     let live = true;
     fetch(`/api/projects/${projectId}/matchups`)
       .then((r) => (r.ok ? r.json() : null))
@@ -49,7 +52,7 @@ export function MatchupProvider({ projectId, dossiers, children }: { projectId?:
     return () => {
       live = false;
     };
-  }, [projectId]);
+  }, [projectId, oneShot]);
   const queuedFor = useCallback((key: string) => state?.queue.find((e) => e.status === "queued" && e.rival.id === key), [state]);
   const undo = useCallback(
     async (entry: MatchupEntry) => {
@@ -143,7 +146,8 @@ function QueuedLine({ entry, ctx }: { entry: MatchupEntry; ctx: Ctx }) {
  */
 export function MatchupGap({ d }: { d: Dossier }) {
   const ctx = useMatchups();
-  if (d.h2h.kind !== "missing" || !d.h2h.alert) return null;
+  const { oneShot } = useProduct();
+  if (oneShot || d.h2h.kind !== "missing" || !d.h2h.alert) return null;
   const q = ctx?.queuedFor(d.key);
   if (q && ctx) return <QueuedLine entry={q} ctx={ctx} />;
   const share = d.tiles[1]?.value;
@@ -164,6 +168,15 @@ export function MatchupGap({ d }: { d: Dossier }) {
  * sentence with "Ask this matchup" as a small link at its end, or the queued line once it is asked. */
 export function MatchupMove({ rival, move }: { rival: { key: string; name: string }; move?: { family: string; text: string; repeat?: true } }) {
   const ctx = useMatchups();
+  const { oneShot } = useProduct();
+  if (oneShot) {
+    // A Sample category is read once: no matchup can be added, so no move points at a next collection.
+    return (
+      <p className={`${T.body} mt-2 text-ink`}>
+        This sample did not ask the AI to choose between you and {rival.name} directly.
+      </p>
+    );
+  }
   const q = ctx?.queuedFor(rival.key);
   if (q && ctx) return <QueuedLine entry={q} ctx={ctx} />;
   const family = move?.family ?? "Close the gap";

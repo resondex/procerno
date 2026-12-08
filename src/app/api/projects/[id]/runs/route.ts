@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { appMayCollect } from "@/lib/product_kind";
 import { waitUntil } from "@vercel/functions";
 import { z } from "zod";
 import { store } from "@/lib/store";
@@ -6,7 +7,7 @@ import { getPlanFor, planAllowsEngine, requireAuth, requireProject } from "@/lib
 import { apiKeyConfigured, currentEngineIds, engineAvailable, ENGINES } from "@/lib/engine/providers";
 import { driveAndChain, runInBackground } from "@/lib/engine/runner";
 import { batchableEngine, submitRunBatches } from "@/lib/engine/batch";
-import { planRunSurfaces } from "@/lib/engine/surfaces";
+import { isOneShotProject, planRunSurfaces } from "@/lib/engine/surfaces";
 import { noteMatchupRun } from "@/lib/engine/matchups";
 import { claimWriteLease, editSetupLeaseKey, releaseWriteLease } from "../../instrument_write";
 
@@ -42,6 +43,14 @@ export async function POST(
     return NextResponse.json(
       { error: "This tracker is archived - unarchive it to run" },
       { status: 409 }
+    );
+  }
+  // A Sample category or a Scan is never collected from the app (Tyler,
+  // 2026-12-07): Procerno starts those by hand.
+  if (!appMayCollect(project)) {
+    return NextResponse.json(
+      { error: "Collections for a sample or a scan are started by Procerno for now." },
+      { status: 403 }
     );
   }
   const body = await req.json().catch(() => ({}));
@@ -107,6 +116,14 @@ export async function POST(
         { status: 409 }
       );
     }
+    // A Sample's category is read once (SAMPLE spec section 3): a failed
+    // run may be retried, anything else may not start a second one.
+    if (isOneShotProject(project) && existing.some((r) => r.status !== "failed")) {
+      return NextResponse.json(
+        { error: "This sample category has already been collected - a sample is read once" },
+        { status: 409 }
+      );
+    }
     run = await store.createRun({
       projectId: id,
       model: models[0],
@@ -115,6 +132,8 @@ export async function POST(
       pipeline,
       // Manual runs obey the same monthly worries rule as scheduled ones.
       surfaces: await planRunSurfaces(id),
+      // The project's search setting rides the run (NULL = the default cap).
+      searchCap: project.search_cap,
     });
     // "Ask this matchup": stamp the run on the matchups planRunSurfaces
     // made live - inside the lease, like every queue write.

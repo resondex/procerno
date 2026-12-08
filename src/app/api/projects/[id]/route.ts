@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
 import { store } from "@/lib/store";
-import { planNextRun } from "@/lib/engine/surfaces";
+import { isOneShotProject, planNextRun } from "@/lib/engine/surfaces";
 import { detailProjectRow } from "@/lib/project_list";
 import { currentEngineId, currentEngineIds, getEngine } from "@/lib/engine/providers";
 import {
@@ -83,6 +83,9 @@ const patchSchema = z.object({
    * Stored prompts, the confirmed board and cached verdicts are untouched;
    * every FUTURE judgment (emerged names, discovery, redraws) reads it. */
   category: z.string().trim().min(2).max(80).optional(),
+  /** The search setting (2026-12-07): null = the product default cap,
+   * 0 = no cap, N = cap N searches per answer. Rides the NEXT run. */
+  searchCap: z.number().int().min(0).max(20).nullable().optional(),
 });
 
 export async function PATCH(
@@ -99,11 +102,12 @@ export async function PATCH(
   if (!parsed.success) {
     return NextResponse.json({ error: "invalid request" }, { status: 400 });
   }
-  if (parsed.data.archived === false && project.archived_at && auth.userId !== null) {
+  if (parsed.data.archived === false && project.archived_at && auth.userId !== null && project.kind !== "sample") {
     // Unarchiving brings the tracker back under the plan's tracker limit.
+    // Sample categories (2026-12-07) neither count nor are limited.
     const plan = await getPlanFor(auth);
     const active = (await store.listProjects(auth.userId)).filter(
-      (p) => !p.archived_at && p.id !== id
+      (p) => !p.archived_at && p.id !== id && p.kind !== "sample"
     );
     if (active.length >= PLAN_TRACKER_LIMITS[plan]) {
       return NextResponse.json(
@@ -113,6 +117,12 @@ export async function PATCH(
         { status: 403 }
       );
     }
+  }
+  if (parsed.data.schedule && parsed.data.schedule !== "none" && isOneShotProject(project)) {
+    return NextResponse.json(
+      { error: "A sample category is read once - it takes no schedule" },
+      { status: 409 }
+    );
   }
   if (parsed.data.schedule && parsed.data.schedule !== "none") {
     const plan = await getPlanFor(auth);
@@ -159,6 +169,9 @@ export async function PATCH(
   }
   if (parsed.data.category) {
     await store.updateProjectCategory(id, parsed.data.category);
+  }
+  if (parsed.data.searchCap !== undefined) {
+    await store.setProjectSearchCap(id, parsed.data.searchCap);
   }
   if (parsed.data.engines) {
     await store.updateProjectEngineSet(id, parsed.data.engines);

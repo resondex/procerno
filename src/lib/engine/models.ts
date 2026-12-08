@@ -107,3 +107,7 @@ export const QUESTION_LABEL_MODEL = pick("QUESTION_LABEL_MODEL", "gpt-6-luna");
  * judgment, so luna; OpenAI-only (a non-gpt value makes the check a no-op). Part of the per-site verdict cache key
  * and of the source views' key. */
 export const SITE_OWNER_MODEL = pick("SITE_OWNER_MODEL", "gpt-6-luna");
+/** Which kind a Scan prompt is (prompt_kind.ts, 2026-12-07): asked only for the prompts the mechanical reading
+ * cannot place, one cached verdict per prompt text. A bounded classification, so luna; OpenAI-only. Part of the
+ * verdict cache key. Not yet measured on real prompts. */
+export const PROMPT_KIND_MODEL = pick("PROMPT_KIND_MODEL", "gpt-6-luna");
