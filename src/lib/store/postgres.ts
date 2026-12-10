@@ -378,6 +378,8 @@ function ensureSchema(): Promise<void> {
       await sql`ALTER TABLE projects ADD COLUMN IF NOT EXISTS code_groups TEXT`;
       // projects.site_owners (2026-11-19): the sites a person entered as brands' own, JSON (lib/site_owners.ts).
       await sql`ALTER TABLE projects ADD COLUMN IF NOT EXISTS site_owners TEXT`;
+      // projects.site_types (2026-12-10): the site types a person entered in the Sites tab, JSON (lib/site_types.ts).
+      await sql`ALTER TABLE projects ADD COLUMN IF NOT EXISTS site_types TEXT`;
       // projects.analysis_decision (2026-11-03): the analysis tier's portfolio
       // record (suggested vs decided triage per position), JSON.
       await sql`ALTER TABLE projects ADD COLUMN IF NOT EXISTS analysis_decision TEXT`;
@@ -1972,6 +1974,17 @@ export const pgStore: Store = {
   async setSiteOwners(projectId, json) {
     const sql = await db();
     await sql`UPDATE projects SET site_owners = ${json} WHERE id = ${projectId}`;
+  },
+
+  async getSiteTypes(projectId) {
+    const sql = await db();
+    const rows = await sql`SELECT site_types FROM projects WHERE id = ${projectId}`;
+    return (rows[0]?.site_types as string | null | undefined) ?? null;
+  },
+
+  async setSiteTypes(projectId, json) {
+    const sql = await db();
+    await sql`UPDATE projects SET site_types = ${json} WHERE id = ${projectId}`;
   },
 
   async getAnalysisDecision(projectId) {

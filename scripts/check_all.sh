@@ -11,7 +11,7 @@ cd "$(dirname "$0")/.." || exit 1
 OUT="${OUT:-${TMPDIR:-/tmp}/procerno_checks}"
 mkdir -p "$OUT"
 
-names=(types registry links citation panels map fixture serve facts statements data typedetail writer sites ties samplescan scan)
+names=(types registry links citation panels map fixture serve facts statements data typedetail writer sites sitetypes ties samplescan scan)
 cmd_types="npx tsc --noEmit -p ."
 cmd_registry="npx tsx scripts/stat_registry_harness.mts"
 cmd_links="npx tsx scripts/brief_links_harness.mts"
@@ -28,6 +28,8 @@ cmd_typedetail="npx tsx scripts/type_detail_harness.mts"
 cmd_writer="npx tsx scripts/brief_writer_tags_test.mts"
 # The site owner check with a fake model, and the source tables on entered + checked owners - on its own copy of the test db.
 cmd_sites="npx tsx scripts/site_owner_test.mts"
+# The site type check with a fake model, the type rules and the Site type tables - on its own copy of the test db.
+cmd_sitetypes="npx tsx scripts/site_type_test.mts"
 # Where the text points to its sources: the reader's cases, a fixed answer, the saved row and the workbench key - on its own copy of the test db.
 cmd_ties="npx tsx scripts/source_ties_test.mts"
 # The Sample / Scan foundation (2026-12-07): storage defaults, search cap request shapes, query capture, per-prompt

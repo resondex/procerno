@@ -13,6 +13,7 @@ import {
   type DataPoolKey,
   type MeasureCtx,
 } from "@/lib/engine/facts/measure_book";
+import { SITE_TYPES, UNTYPED_LABEL, SITE_TYPE_LABEL, isSiteType } from "@/lib/site_types";
 import { EVIDENCE_CAP } from "./evidence_panel";
 import { MODE_LABEL, TIER_LABEL } from "./view_parts";
 
@@ -40,9 +41,15 @@ import { MODE_LABEL, TIER_LABEL } from "./view_parts";
  * (facts/sources.ts). "Source" works like "Argument": a context list when the
  * lead number reads a source (each row reads its own site), a filter
  * otherwise (the answers citing that site, scope `when` "srcany:<site>").
+ *
+ * Site types (2026-12-10): what kind of site each cited site is (lib/site_types.ts). "Site type" works the same way:
+ * a context list when the lead number reads a site type (each row reads its own type, passed to the book in the
+ * source slot as "type:<type>"), a filter otherwise (the answers citing a site of that type, scope `when`
+ * "srctype:<type>"). Its values are the types at least one cited site has, in the fixed order, then "Not typed" when
+ * any cited site has none. A number that reads a site type is offered only on a payload where some site has a type.
  */
 
-export type DimKey = "none" | "room" | "worry" | "rival" | "stage" | "question" | "engine" | "vendor" | "tier" | "mode" | "brand" | "parent" | "argument" | "source";
+export type DimKey = "none" | "room" | "worry" | "rival" | "stage" | "question" | "engine" | "vendor" | "tier" | "mode" | "brand" | "parent" | "argument" | "source" | "sitetype";
 
 export const DIMS: { key: DimKey; label: string }[] = [
   { key: "none", label: "None" },
@@ -59,6 +66,7 @@ export const DIMS: { key: DimKey; label: string }[] = [
   { key: "parent", label: "Company" },
   { key: "argument", label: "Argument" },
   { key: "source", label: "Source" },
+  { key: "sitetype", label: "Site type" },
 ];
 export const DIM_LABEL = Object.fromEntries(DIMS.map((d) => [d.key, d.label])) as Record<DimKey, string>;
 const DIM_KEYS = new Set<string>(DIMS.map((d) => d.key));
@@ -79,6 +87,7 @@ export const DIM_NOUN: Record<DimKey, string> = {
   parent: "company",
   argument: "argument",
   source: "source",
+  sitetype: "site type",
 };
 
 /** Dimensions a table can be narrowed to one value of ("only this buyer"):
@@ -163,6 +172,9 @@ export interface PivotSettings {
   arg: string | null;
   /** The source (site) a source number reads, by name; null = the most cited. */
   src: string | null;
+  /** The site type a site-type number reads ("company" ... or "none" for untyped); null / absent = the type of the
+   * most cited typed site. */
+  stype?: string | null;
   /** Only the answers carrying this value (search sets it); absent = all. */
   where?: PivotWhere | null;
 }
@@ -181,6 +193,7 @@ export function sanitizeSettings(x: unknown): PivotSettings | null {
     brand: typeof o.brand === "string" ? o.brand : null,
     arg: typeof o.arg === "string" ? o.arg : null,
     src: typeof o.src === "string" ? o.src : null,
+    stype: typeof o.stype === "string" ? o.stype : null,
     where:
       w && typeof w === "object" && typeof w.label === "string" && FILTER_DIMS.includes(dim(w.dim))
         ? { dim: dim(w.dim), label: w.label }
@@ -198,6 +211,8 @@ export interface Resolved {
   arg: number;
   /** Index into the payload's `sources`. */
   src: number;
+  /** The site type a site-type number reads when no Site type dimension sets it ("company" ... or "none"). */
+  stype: string;
   /** The groups this payload carries, in journey order. */
   present: DataPoolKey[];
   /** The group's answers (the filter applied). */
@@ -205,9 +220,23 @@ export interface Resolved {
   needsBrand: boolean;
   needsArg: boolean;
   needsSrc: boolean;
+  needsType: boolean;
   /** The filter, when legal for this group; poolRows are already narrowed. */
   where: PivotWhere | null;
 }
+
+/** The site types a payload's cited sites carry, in the fixed order, then "none" when any cited site is untyped;
+ * [] when the payload carries no types at all (built without them, or no site has a type). */
+export function presentSiteTypes(data: WorkbenchView): string[] {
+  const st = data.sourceType;
+  if (!st || !st.some((t) => t >= 0)) return [];
+  const seen = new Set(st.map((t) => (t >= 0 ? SITE_TYPES[t] : "none")));
+  return [...SITE_TYPES.filter((t) => seen.has(t)), ...(seen.has("none") ? ["none"] : [])];
+}
+/** Does any cited site in the payload have a type? */
+export const hasSiteTypes = (data: WorkbenchView) => presentSiteTypes(data).length > 0;
+/** A site type's reader-facing name ("none" = Not typed). */
+export const siteTypeName = (t: string) => (isSiteType(t) ? SITE_TYPE_LABEL[t] : UNTYPED_LABEL);
 
 /** The groups a payload carries, in journey order. */
 export function presentPools(data: WorkbenchView): DataPoolKey[] {
@@ -234,6 +263,10 @@ export function dimReason(data: WorkbenchView, pool: DataPoolKey, measure: Measu
     case "argument":
       return poolRows.some((f) => (f.args ?? []).length > 0) ? null : "no arguments are coded for these questions";
     case "source":
+      if (measure.stype) return "this number reads a type of site, not one site";
+      return poolRows.some((f) => (f.sources ?? []).length > 0) ? null : "none of these answers cite a source";
+    case "sitetype":
+      if (!hasSiteTypes(data)) return "no cited site has a type yet";
       return poolRows.some((f) => (f.sources ?? []).length > 0) ? null : "none of these answers cite a source";
     default:
       return null;
@@ -251,13 +284,14 @@ export function resolveSettings(s: PivotSettings, data: WorkbenchView): Resolved
   const present = presentPools(data);
   const pool = s.pool && present.includes(s.pool) ? s.pool : present.includes("what_to_buy") ? "what_to_buy" : (present[0] ?? null);
   if (!pool) return null;
+  const typesHere = hasSiteTypes(data);
   let measures = [...new Set(s.measures)]
     .map((id) => DATA_BY_ID.get(id))
-    .filter((m): m is MeasureDef => !!m && !illegalReason(m, pool));
+    .filter((m): m is MeasureDef => !!m && !illegalReason(m, pool) && (!m.stype || typesHere));
   if (measures.length === 0) {
     const d = POOL_DEFAULT[pool];
     const fallback = d ? DATA_BY_ID.get(d) : undefined;
-    const first = fallback && !illegalReason(fallback, pool) ? fallback : MEASURES.find((m) => !illegalReason(m, pool));
+    const first = fallback && !illegalReason(fallback, pool) ? fallback : MEASURES.find((m) => !illegalReason(m, pool) && !m.stype);
     if (!first) return null;
     measures = [first];
   }
@@ -276,6 +310,10 @@ export function resolveSettings(s: PivotSettings, data: WorkbenchView): Resolved
   const arg = a >= 0 ? a : 0;
   const sx = s.src === null || !data.sources ? -1 : data.sources.indexOf(s.src);
   const src = sx >= 0 ? sx : 0;
+  // The site type a site-type number reads: the one asked, else the type of the most cited typed site.
+  const types = presentSiteTypes(data);
+  const firstTyped = (data.sourceType ?? []).find((t) => t >= 0);
+  const stype = s.stype && types.includes(s.stype) ? s.stype : firstTyped !== undefined ? SITE_TYPES[firstTyped] : (types[0] ?? "none");
   const byBrand = (d: DimKey) => d === "brand" || d === "parent";
   return {
     pool,
@@ -285,11 +323,13 @@ export function resolveSettings(s: PivotSettings, data: WorkbenchView): Resolved
     brand,
     arg,
     src,
+    stype,
     present,
     poolRows,
     needsBrand: measures.some((m) => m.brand) && !byBrand(rowDim) && !byBrand(colDim),
     needsArg: measures.some((m) => m.arg) && rowDim !== "argument" && colDim !== "argument",
     needsSrc: measures.some((m) => m.src) && rowDim !== "source" && colDim !== "source",
+    needsType: measures.some((m) => m.stype) && rowDim !== "sitetype" && colDim !== "sitetype",
     where,
   };
 }
@@ -351,6 +391,7 @@ export function settingsOf(r: Resolved, data: WorkbenchView): PivotSettings {
     brand: r.brand === data.target ? null : (data.brands[r.brand]?.name ?? null),
     arg: data.args[r.arg] ?? null,
     src: data.sources?.[r.src] ?? null,
+    stype: r.stype,
     where: r.where,
   };
 }
@@ -382,6 +423,8 @@ export interface DimValue {
   arg?: number;
   /** Source context: the index into `sources` it reads. */
   src?: number;
+  /** Site type context: the type it reads ("company" ... or "none"). */
+  stype?: string;
   /** The scope fields it narrows. */
   scope?: Partial<Scope>;
 }
@@ -404,7 +447,7 @@ export const cellKey = (r: DimValue, c: PivotCol) => `${r.key}|${c.key}`;
 const enc = (s: string) => encodeURIComponent(s);
 
 export function computePivot(res: Resolved, data: WorkbenchView): Pivot {
-  const { measures, rowDim, colDim, brand, arg, src, poolRows, pool } = res;
+  const { measures, rowDim, colDim, brand, arg, src, stype, poolRows, pool } = res;
   const lead = measures[0];
   const B = data.brands;
   const T = B[data.target];
@@ -438,6 +481,9 @@ export function computePivot(res: Resolved, data: WorkbenchView): Pivot {
   const srcAt = new Map(sites.map((x, i) => [x, i]));
   const srcFilter = (i: number): DimValue => ({ ...srcValues[i], scope: { when: `srcany:${enc(sites[i])}` } });
   const one = (key: string, label: string, scope: Partial<Scope>): DimValue => ({ key, label, match: label, scope });
+  const typeValues: DimValue[] = presentSiteTypes(data).map((t) => ({ key: `st:${t}`, label: siteTypeName(t), match: siteTypeName(t), stype: t }));
+  const typeAt = new Map(typeValues.map((v) => [v.stype!, v]));
+  const typeFilter = (t: string): DimValue => ({ ...typeAt.get(t)!, stype: undefined, scope: { when: `srctype:${enc(t)}` } });
 
   const valuesOf = (dim: DimKey): ((f: AnswerFact) => DimValue[]) | DimValue[] => {
     switch (dim) {
@@ -475,6 +521,9 @@ export function computePivot(res: Resolved, data: WorkbenchView): Pivot {
       case "source":
         if (lead.src) return srcValues;
         return (f) => (f.sources ?? []).map((x) => srcFilter(srcAt.get(x.site)!));
+      case "sitetype":
+        if (lead.stype) return typeValues;
+        return (f) => [...new Set((f.sources ?? []).map((x) => x.type ?? "none"))].filter((t) => typeAt.has(t)).map(typeFilter);
     }
   };
   const rowVals = valuesOf(rowDim);
@@ -494,7 +543,7 @@ export function computePivot(res: Resolved, data: WorkbenchView): Pivot {
     const argIdx = rv.arg ?? cv.arg ?? arg;
     const argCode = m.arg ? (data.args[argIdx] ?? null) : null;
     const srcIdx = rv.src ?? cv.src ?? src;
-    const site = m.src ? (sites[srcIdx] ?? null) : null;
+    const site = m.src ? (sites[srcIdx] ?? null) : m.stype ? `type:${rv.stype ?? cv.stype ?? stype}` : null;
     const scope: Scope = { ...baseScope, ...rv.scope, ...cv.scope };
     const companyKeys = head.startsWith("co:") ? new Set([...(rv.brands ?? cv.brands ?? [])].map((i) => B[i].key)) : null;
     const ctx: MeasureCtx = { set, brand: head === "ai" || head === "rival" || companyKeys ? null : head, brands: companyKeys, rival: head === "rival", arg: argCode, src: site, cond: null, slice: null };
@@ -563,6 +612,10 @@ export function computePivot(res: Resolved, data: WorkbenchView): Pivot {
         .sort((a, b) => b.n - a.n || a.v.label.localeCompare(b.v.label))
         .slice(0, DIM_CAP)
         .map((s) => s.v);
+    } else if (dim === "sitetype") {
+      // The fixed order of the types, "Not typed" last.
+      const order = typeValues.map((v) => v.key);
+      list.sort((a, b) => order.indexOf(a.key) - order.indexOf(b.key));
     } else if (dim === "question") {
       // Grouped under the question type, then the questions carrying most of the numerator first.
       list = list

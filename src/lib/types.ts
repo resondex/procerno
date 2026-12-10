@@ -1322,6 +1322,11 @@ export interface Store {
    * count sources and by the Sites tab. null = nothing entered. */
   getSiteOwners(projectId: string): Promise<string | null>;
   setSiteOwners(projectId: string, json: string | null): Promise<void>;
+  /** projects.site_types (2026-12-10): the site types a person entered in the Sites tab, JSON
+   * {[site]: {type, at}} (lib/site_types.ts). Not part of the Project payload; read by the views that count site
+   * types and by the Sites tab. null = nothing entered. */
+  getSiteTypes(projectId: string): Promise<string | null>;
+  setSiteTypes(projectId: string, json: string | null): Promise<void>;
   /** projects.analysis_decision (2026-11-03): the analysis tier's portfolio
    * record - suggested vs decided triage per position plus the playbook
    * flag, stored as JSON (AnalysisDecision in engine/analysis_types). Not

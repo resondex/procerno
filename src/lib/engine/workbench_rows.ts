@@ -15,6 +15,7 @@ import type { AnswerFact, Bucket, NamedBrand, QuestionType } from "./facts/answe
 import { VERDICT_FIELDS, VERDICT_VALUES } from "./facts/basics";
 import type { DataPoolKey } from "./facts/measure_book";
 import type { EngineMode, EngineTier } from "./providers";
+import { SITE_TYPES } from "../site_types";
 
 export interface WbBrand {
   /** The dictionary entry id ("?<...>" for a name the dictionary cannot place). */
@@ -107,6 +108,9 @@ export interface WorkbenchView {
   sources: string[];
   /** Whose own site each source is: indexes into `brands`, [] = nobody's (aligned with `sources`). */
   sourceOwner: number[][];
+  /** What kind of site each source is: an index into SITE_TYPES, -1 = untyped (aligned with `sources`); absent when the
+   * payload was built without the site types (lib/site_types.ts). */
+  sourceType?: number[];
   /** Answer ids, index-addressed by facts (the evidence drill). */
   responseIds: string[];
   facts: WbFact[];
@@ -179,7 +183,14 @@ export function decodeFacts(view: WorkbenchView): AnswerFact[] {
       pairings: null,
       rules: null,
       conds: null,
-      sources: srcs ? srcs.map((i) => ({ site: view.sources[i], owners: (view.sourceOwner[i] ?? []).map((j) => B[j].key), ...(readable ? { used: usedSet.has(view.sources[i]) } : {}) })) : null,
+      sources: srcs
+        ? srcs.map((i) => ({
+            site: view.sources[i],
+            owners: (view.sourceOwner[i] ?? []).map((j) => B[j].key),
+            ...(readable ? { used: usedSet.has(view.sources[i]) } : {}),
+            ...(view.sourceType ? { type: SITE_TYPES[view.sourceType[i]] ?? null } : {}),
+          }))
+        : null,
       ties: tie ? { style: TIE_STYLE[tie[0]] ?? "none", used: [...usedSet] } : null,
       ...(readable ? { quoteAt: tie![2] ? { line: 0, how: "exact" as const, sites: tie![2].map((i) => view.sources[i]) } : null } : {}),
     };

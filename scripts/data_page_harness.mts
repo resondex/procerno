@@ -180,7 +180,7 @@ for (const project of projects) {
   for (const m of DATA_MEASURES) {
     const pool = DATA_POOLS.map((p: any) => p.key).find((k: string) => present.includes(k) && !pc.illegalReason({ ...m, brand: m.subject === "brand" }, k));
     if (!pool) continue;
-    check(wb, `measure ${m.id}`, { pool, measures: [m.id], row: m.src ? "source" : m.subject === "brand" ? "brand" : m.arg ? "argument" : "engine", col: "none", brand: null, arg: null, src: null, where: null }, "built");
+    check(wb, `measure ${m.id}`, { pool, measures: [m.id], row: m.src ? "source" : m.stype ? "sitetype" : m.subject === "brand" ? "brand" : m.arg ? "argument" : "engine", col: "none", brand: null, arg: null, src: null, where: null }, "built");
   }
   // The Panel lens: the payload cut to the search assistants; every cell's scope carries them.
   const search = wb.engines.filter((e: any) => e.mode === "search").map((e: any) => e.id);
@@ -201,6 +201,30 @@ for (const project of projects) {
     for (const e of lib.LIBRARY) if (e.kind === "pivot" && e.row === "parent" && lib.entryAvailable(e, cwb)) check(cwb, `company ${e.id}`, lib.entrySettings(e), "company", cbook);
     check(cwb, "company, funnel", { pool: "what_to_buy", measures: ["named", "recommended", "picked", "named_first"], row: "parent", col: "none", brand: null, arg: null, src: null, where: null }, "company", cbook);
     check(cwb, "company, by room", { pool: "what_to_buy", measures: ["share_of_picks"], row: "room", col: "parent", brand: null, arg: null, src: null, where: null }, "company", cbook);
+  }
+  // Site types (2026-12-10): the test copy carries no saved site types until live is typed, so the Site type tables
+  // are checked on a copy of the data with made-up types (in memory only; every fifth site left untyped) - the
+  // three ready-made tables, the dimension as a context list, a filter and a column, and the type numbers.
+  {
+    const TYPES = ["company", "retail", "specialist", "news", "comparison", "community", "official", "small", "other"];
+    const siteTypes: Record<string, string> = {};
+    (wb.sources as string[]).forEach((site, i) => {
+      if (i % 5 !== 4) siteTypes[site] = TYPES[i % TYPES.length];
+    });
+    const tdata: any = { ...data, siteTypes };
+    const twb: any = computeWorkbench(tdata, {});
+    const tbook = factBook(buildAnswerFacts({ ...tdata }, {}));
+    for (const e of lib.LIBRARY) if (e.kind === "pivot" && e.needsTypes) {
+      if (!lib.entryAvailable(e, twb)) fail(`${project.brand}: the ready-made table ${e.id} is not shown with site types`);
+      if (lib.entryAvailable(e, wb) && !pc.hasSiteTypes(wb)) fail(`${project.brand}: the ready-made table ${e.id} shows with no site type`);
+      check(twb, `types ${e.id}`, lib.entrySettings(e), "library", tbook);
+    }
+    const b = { brand: null, arg: null, src: null, where: null };
+    check(twb, "types, by mode", { ...b, pool: "what_to_buy", measures: ["cites_type"], row: "sitetype", col: "mode" }, "built", tbook);
+    check(twb, "types, filter", { ...b, pool: "what_to_buy", measures: ["picked", "share_of_picks"], row: "sitetype", col: "none" }, "built", tbook);
+    check(twb, "types, column", { ...b, pool: "what_to_buy", measures: ["named"], row: "brand", col: "sitetype" }, "built", tbook);
+    check(twb, "types, default type", { ...b, pool: "what_to_buy", measures: ["cites_type"], row: "engine", col: "none" }, "built", tbook);
+    check(twb, "types, h2h", { ...b, pool: "h2h", measures: ["cites_type_when_picked", "cites_type_when_other_picked"], row: "sitetype", col: "none" }, "built", tbook);
   }
   console.log(`${project.brand}: ${tot.tables} tables so far, ${tot.cells} cells`);
 }

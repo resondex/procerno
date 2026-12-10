@@ -1,0 +1,285 @@
+import { createHash } from "node:crypto";
+import { withCostContext } from "../cost_log";
+import { store } from "../store";
+import { enteredTypes, isSiteType, parseSiteTypes, resolvedSiteTypes, type SiteType } from "../site_types";
+import { SITE_CHUNK, SITE_MIN_ANSWERS, citedSitesOf, type CitedSite, type SiteToCheck } from "./site_owner";
+import { SITE_TYPE_MODEL } from "./models";
+import { apiKeyConfigured, openaiClient } from "./providers";
+import type { Project, Run } from "../types";
+
+/**
+ * What kind of site a cited site is - the saved model check (2026-12-10, Tyler: "Yes, test it" -> build). A second
+ * fact beside whose own site it is (site_owner.ts), independent of it. The second of two type rules
+ * (lib/site_types.ts): what a person entered wins, then this check; else the site is untyped.
+ *
+ * A site's type is the SAME on every tracker, so the per-site verdict is GLOBAL, judged once and kept forever (the
+ * saved-tracker rule):
+ *   site_type:<SITE_TYPE_VERSION>:<model>:<sha256 of the site>  ->  {"type": "<type>"}
+ * A site typed for one tracker is never judged again for another.
+ *
+ * Which sites are typed: every site cited by at least SITE_MIN_ANSWERS answers of the run the dashboard shows, most
+ * cited first, SITE_CHUNK sites per call, each with up to two of its cited URLs as written. The prompt, the user
+ * message, the schema and the request are byte-identical to what was tested on 2026-12-10
+ * (~/Documents/procerno_eval/site_types_2026-12-10/): no tracker context, no site, brand or category examples.
+ *
+ * The views never call the model. After a prewarm, the run's types are written as ONE snapshot row
+ *   site_type_run:<SITE_TYPE_VERSION>:<model>:<project id>:<run id>  ->  {"types": {[site]: type}}
+ * which is what a view reads; its hash (with what a person entered) rides the view's cache key (siteTypeStamp).
+ *
+ * Keyless environments judge nothing and write nothing. Ledger purpose views:site_type.
+ */
+
+// ty1 (2026-12-10): first rules. Bump when the prompt changes meaning; types then re-judge on the next prewarm.
+export const SITE_TYPE_VERSION = "ty1";
+/** The saved-tracker rule: a self-versioned verdict reads forever. */
+const CACHE_TTL_MS = 100 * 365 * 24 * 3600 * 1000;
+/** Calls in flight at once. */
+const CONCURRENCY = 4;
+
+const sha = (s: string) => createHash("sha256").update(s).digest("hex");
+export const siteTypeKey = (site: string, model = SITE_TYPE_MODEL) => `site_type:${SITE_TYPE_VERSION}:${model}:${sha(site)}`;
+export const siteTypeSnapshotKey = (projectId: string, runId: string, model = SITE_TYPE_MODEL) =>
+  `site_type_run:${SITE_TYPE_VERSION}:${model}:${projectId}:${runId}`;
+
+/* ------------------------------- the prompt (as tested, do not reword) ------------------------------- */
+
+/** No site, brand or category examples (operating rule, 2026-10-03). */
+export const SITE_TYPE_SYSTEM =
+  "You decide what kind of website each site is. You are given websites that AI assistants cited, each with up to two of the addresses cited on it. Give each site exactly one type.\n" +
+  "Types:\n" +
+  "- company: the site of a company or brand that sells its own product or service, including its store, help pages, blog and any other content it publishes there.\n" +
+  "- retail: a retailer, marketplace, reseller, deal, coupon or cashback site - it sells, or sends buyers to, products made by many other companies.\n" +
+  "- specialist: an editorial publication that covers one field or subject area, with articles, reviews and guides written by its own staff or contributors.\n" +
+  "- news: a general news outlet, newspaper, magazine or portal that covers many unrelated subjects.\n" +
+  "- comparison: a site whose main purpose is to compare, rank or rate products or providers, or to collect ratings and reviews from users.\n" +
+  "- community: a site whose content is posted by its users - a forum, social network, video platform or question-and-answer site.\n" +
+  "- official: a government body, regulator, professional or trade association, university, hospital or other non-commercial expert institution.\n" +
+  "- small: an independent blog or small site with no recognizable publication, company or institution behind it.\n" +
+  "- other: none of the above, or you cannot tell what the site is.\n" +
+  "Rules:\n" +
+  "- Judge what the site mainly is, not the one page cited. The addresses are only a hint.\n" +
+  "- A company that mainly sells other companies' products is retail, not company.\n" +
+  "- A company's own site stays company even when the page cited is an article or a comparison it published.\n" +
+  "- Return every site exactly once, written exactly as given.";
+
+export function siteTypeUserMessage(sites: readonly SiteToCheck[]): string {
+  return "Sites:\n" + sites.map((s, k) => `${k + 1}. ${s.site}${s.urls.slice(0, 2).map((u) => `\n   ${u}`).join("")}`).join("\n");
+}
+
+const TYPES_ENUM = ["company", "retail", "specialist", "news", "comparison", "community", "official", "small", "other"];
+const SCHEMA = {
+  type: "object",
+  additionalProperties: false,
+  properties: {
+    sites: {
+      type: "array",
+      items: { type: "object", additionalProperties: false, properties: { site: { type: "string" }, type: { type: "string", enum: TYPES_ENUM } }, required: ["site", "type"] },
+    },
+  },
+  required: ["sites"],
+};
+
+/** The model call, injectable for tests: sites in -> the type each was given, by the site as the reply wrote it
+ * (lower-cased, trimmed), as written (validated by the caller). A site the reply leaves out is absent. Throws on a
+ * failed or cut-off call. */
+export type SiteTypeJudge = (input: { sites: readonly SiteToCheck[] }) => Promise<Map<string, string>>;
+
+const openaiSiteTypeJudge: SiteTypeJudge = async ({ sites }) => {
+  const res = await openaiClient().chat.completions.create({
+    model: SITE_TYPE_MODEL,
+    // As tested: completion cap 4000, reasoning off (gpt-6 / gpt-5 family; an override to another family gets the
+    // classic parameters).
+    ...(/^gpt-[5-9]/.test(SITE_TYPE_MODEL) ? { max_completion_tokens: 4000, reasoning_effort: "none" as const } : { temperature: 0, max_tokens: 4000 }),
+    messages: [
+      { role: "system", content: SITE_TYPE_SYSTEM },
+      { role: "user", content: siteTypeUserMessage(sites) },
+    ],
+    response_format: { type: "json_schema", json_schema: { name: "site_types", strict: true, schema: SCHEMA } },
+  });
+  if (res.choices[0]?.finish_reason === "length") throw new Error(`site type batch cut off (${sites.length} sites)`);
+  const parsed = JSON.parse(res.choices[0]?.message?.content ?? '{"sites":[]}') as { sites?: { site?: unknown; type?: unknown }[] };
+  const out = new Map<string, string>();
+  for (const r of parsed.sites ?? []) {
+    if (typeof r.site !== "string" || typeof r.type !== "string") continue;
+    out.set(r.site.trim().toLowerCase(), r.type);
+  }
+  return out;
+};
+
+/* ------------------------------- reads ------------------------------- */
+
+/** The saved per-site types (global), for the sites that have one. Cache read only. */
+export async function readSiteTypeVerdicts(sites: readonly string[]): Promise<Map<string, SiteType>> {
+  const out = new Map<string, SiteType>();
+  if (sites.length === 0) return out;
+  const keys = sites.map((s) => siteTypeKey(s));
+  let hits = new Map<string, string>();
+  for (let i = 0; i < keys.length; i += 500) {
+    const got = await store.cacheGetMany(keys.slice(i, i + 500), CACHE_TTL_MS);
+    hits = new Map([...hits, ...got]);
+  }
+  sites.forEach((s, i) => {
+    const raw = hits.get(keys[i]);
+    if (!raw) return;
+    try {
+      const v = JSON.parse(raw) as { type?: unknown };
+      if (isSiteType(v.type)) out.set(s, v.type);
+    } catch {
+      /* a corrupt row is a miss */
+    }
+  });
+  return out;
+}
+
+/** The run's type snapshot (what a view reads): its raw row (null = no prewarm wrote one) and site -> type. */
+export async function readSiteTypeSnapshot(projectId: string, runId: string): Promise<{ raw: string | null; types: Record<string, SiteType> }> {
+  const raw = await store.cacheGet(siteTypeSnapshotKey(projectId, runId), CACHE_TTL_MS);
+  if (!raw) return { raw: null, types: {} };
+  try {
+    const v = JSON.parse(raw) as { types?: Record<string, unknown> };
+    const types: Record<string, SiteType> = {};
+    for (const [site, t] of Object.entries(v.types ?? {})) if (isSiteType(t)) types[site] = t;
+    return { raw, types };
+  } catch {
+    return { raw: null, types: {} };
+  }
+}
+
+/** What the two type rules read for one run: what a person entered and the run's saved check (site -> type each). */
+export interface SiteTypeLoad {
+  entered: Record<string, SiteType>;
+  checked: Record<string, SiteType>;
+}
+
+export async function loadSiteTypeRules(projectId: string, runId: string): Promise<SiteTypeLoad> {
+  const [enteredRaw, snap] = await Promise.all([store.getSiteTypes(projectId), readSiteTypeSnapshot(projectId, runId)]);
+  return { entered: enteredTypes(parseSiteTypes(enteredRaw)), checked: snap.types };
+}
+
+/** Every site either rule types, resolved (entered over the check) - what a view reads (ViewData.siteTypes). */
+export async function loadSiteTypeInputs(projectId: string, runId: string): Promise<Record<string, SiteType>> {
+  const r = await loadSiteTypeRules(projectId, runId);
+  return resolvedSiteTypes(r.entered, r.checked);
+}
+
+/** The part of a view's cache key the site types ride: the rules version and model, the entered map and the run's
+ * type snapshot (each by a short hash of its stored row). Two small reads; never the run's answers. */
+export async function siteTypeStamp(projectId: string, runId: string): Promise<string> {
+  const [entered, snap] = await Promise.all([store.getSiteTypes(projectId), store.cacheGet(siteTypeSnapshotKey(projectId, runId), CACHE_TTL_MS)]);
+  const h = (s: string | null) => (s ? sha(s).slice(0, 12) : "none");
+  return `types:${SITE_TYPE_VERSION}:${SITE_TYPE_MODEL}:${h(entered)}:${h(snap)}`;
+}
+
+/* ------------------------------- the check ------------------------------- */
+
+export interface SiteTypePlan {
+  /** The sites to type (cited by at least SITE_MIN_ANSWERS answers), most cited first. */
+  sites: CitedSite[];
+  /** The saved types among them (global). */
+  cached: Map<string, SiteType>;
+  /** The sites with no saved type, in the order they would be sent. */
+  misses: CitedSite[];
+}
+
+/** What a prewarm would send for one run. Reads only (the run and the cache); no model call. */
+export async function planSiteTypeCheck(run: Run, project: Project): Promise<SiteTypePlan | null> {
+  const { loadViewData } = await import("./view_data");
+  const data = await loadViewData(run, project);
+  if (!data) return null;
+  const sites = (await citedSitesOf(data)).filter((s) => s.answers >= SITE_MIN_ANSWERS);
+  const cached = await readSiteTypeVerdicts(sites.map((s) => s.site));
+  return { sites, cached, misses: sites.filter((s) => !cached.has(s.site)) };
+}
+
+export interface SiteTypeWarmCounts {
+  /** Sites to type on the run. */
+  sites: number;
+  /** Already typed before this call (on any tracker). */
+  cached: number;
+  /** Typed by this call. */
+  judged: number;
+  /** Left untyped: a failed call, a site the reply left out twice or typed off the list, or out of time. */
+  failed: number;
+}
+
+/**
+ * Type the run's never-typed sites and write the run's snapshot. No key (and no injected judge) = a no-op that reads
+ * nothing and writes nothing. A chunk that fails is skipped and logged, never thrown; a site the reply leaves out (or
+ * types off the list) is sent once more on its own chunk, and still without a type is left untyped - never "other",
+ * nothing cached, the next prewarm asks again.
+ */
+export async function prewarmSiteTypes(
+  run: Run,
+  project: Project,
+  opts: { deadlineMs?: number; judge?: SiteTypeJudge } = {}
+): Promise<SiteTypeWarmCounts> {
+  const zero: SiteTypeWarmCounts = { sites: 0, cached: 0, judged: 0, failed: 0 };
+  const judge = opts.judge ?? (apiKeyConfigured() && /^gpt-/.test(SITE_TYPE_MODEL) ? openaiSiteTypeJudge : null);
+  if (!judge) return zero;
+  const plan = await planSiteTypeCheck(run, project);
+  if (!plan || plan.sites.length === 0) return zero;
+  const counts: SiteTypeWarmCounts = { sites: plan.sites.length, cached: plan.cached.size, judged: 0, failed: 0 };
+  const types = new Map(plan.cached);
+  const meta = { brand: project.brand, category: project.category, projectId: project.id };
+  const late = () => opts.deadlineMs !== undefined && Date.now() > opts.deadlineMs;
+
+  const ask = async (chunk: readonly CitedSite[]): Promise<Map<string, SiteType>> => {
+    const got = await judge({ sites: chunk.map(({ site, urls }) => ({ site, urls })) });
+    const out = new Map<string, SiteType>();
+    for (const s of chunk) {
+      const t = got.get(s.site);
+      if (isSiteType(t)) out.set(s.site, t);
+    }
+    return out;
+  };
+  const chunks: CitedSite[][] = [];
+  for (let i = 0; i < plan.misses.length; i += SITE_CHUNK) chunks.push(plan.misses.slice(i, i + SITE_CHUNK));
+
+  await withCostContext({ purpose: "views:site_type", projectId: project.id }, async () => {
+    let next = 0;
+    await Promise.all(
+      Array.from({ length: Math.min(CONCURRENCY, chunks.length) }, async () => {
+        while (next < chunks.length) {
+          const chunk = chunks[next++];
+          if (late()) {
+            counts.failed += chunk.length;
+            continue;
+          }
+          try {
+            const got = await ask(chunk);
+            const omitted = chunk.filter((s) => !got.has(s.site));
+            if (omitted.length > 0 && !late()) {
+              try {
+                for (const [s, t] of await ask(omitted)) got.set(s, t);
+              } catch (err) {
+                console.error(`site type check: retry of ${omitted.length} omitted sites failed for ${project.id}:`, err);
+              }
+            }
+            for (const s of chunk) {
+              const t = got.get(s.site);
+              if (!t) {
+                counts.failed++;
+                continue;
+              }
+              types.set(s.site, t);
+              counts.judged++;
+              await store.cacheSet(siteTypeKey(s.site), JSON.stringify({ type: t }), meta).catch(() => {});
+            }
+          } catch (err) {
+            counts.failed += chunk.length;
+            console.error(`site type check: a chunk of ${chunk.length} sites failed for ${project.id}:`, err);
+          }
+        }
+      })
+    );
+  });
+
+  // The run's snapshot: every checked site with a type, sorted, no timestamp - an unchanged set writes the same row,
+  // so the views' key does not move.
+  const snapshot = JSON.stringify({
+    types: Object.fromEntries(plan.sites.filter((s) => types.has(s.site)).map((s) => [s.site, types.get(s.site)!]).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))),
+  });
+  const prior = await store.cacheGet(siteTypeSnapshotKey(project.id, run.id), CACHE_TTL_MS);
+  if (prior !== snapshot) await store.cacheSet(siteTypeSnapshotKey(project.id, run.id), snapshot, meta);
+  return counts;
+}

@@ -383,6 +383,10 @@ function createDb(): Database.Database {
   if (!cols.some((c) => c.name === "site_owners")) {
     db.exec("ALTER TABLE projects ADD COLUMN site_owners TEXT");
   }
+  // projects.site_types (2026-12-10): the site types a person entered in the Sites tab (lib/site_types.ts).
+  if (!cols.some((c) => c.name === "site_types")) {
+    db.exec("ALTER TABLE projects ADD COLUMN site_types TEXT");
+  }
   if (!cols.some((c) => c.name === "reasons_adapter")) {
     db.exec("ALTER TABLE projects ADD COLUMN reasons_adapter TEXT");
   }
@@ -2212,6 +2216,17 @@ export const sqliteStore: Store = {
 
   async setSiteOwners(projectId, json) {
     getDb().prepare("UPDATE projects SET site_owners = ? WHERE id = ?").run(json, projectId);
+  },
+
+  async getSiteTypes(projectId) {
+    const row = getDb()
+      .prepare("SELECT site_types FROM projects WHERE id = ?")
+      .get(projectId) as { site_types: string | null } | undefined;
+    return row?.site_types ?? null;
+  },
+
+  async setSiteTypes(projectId, json) {
+    getDb().prepare("UPDATE projects SET site_types = ? WHERE id = ?").run(json, projectId);
   },
 
   async setCodeGroups(projectId, groupsJson) {

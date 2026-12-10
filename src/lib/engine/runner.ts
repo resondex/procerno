@@ -4,6 +4,7 @@ import { completeWithEngine, engineAvailable, getEngine } from "./providers";
 import { analyzePromptHealth } from "./prompt_health";
 import { prewarmContextVerdicts } from "./context_judge";
 import { prewarmSiteOwners } from "./site_owner";
+import { prewarmSiteTypes } from "./site_type";
 import { prewarmSourceTies } from "./source_ties_run";
 import { prewarmWrittenBriefs, writtenBriefsEntitled } from "./brief_writer";
 import { queueUnresolvedNames, runPostQueueSteps } from "./dict_queue";
@@ -669,6 +670,15 @@ async function finalizeHeld(runId: string, run: Run, project: Project): Promise<
     if (sw.judged > 0 || sw.failed > 0) console.log(`site owner check: ${sw.judged} judged, ${sw.cached} cached, ${sw.failed} left of ${sw.sites} sites`);
   } catch (err) {
     console.error("site owner check failed:", err);
+  }
+  // What kind of site each cited site is (site_type.ts): the run's never-typed sites (a type is global - a site typed
+  // for any tracker is a cache hit), so the Data page's site-type numbers read a saved check. No key is a no-op.
+  // 60s soft budget, clamped like the owner check above.
+  try {
+    const ty = await prewarmSiteTypes(run, project, { deadlineMs: Math.min(Date.now() + 60_000, finalizeStart + 240_000) });
+    if (ty.judged > 0 || ty.failed > 0) console.log(`site type check: ${ty.judged} judged, ${ty.cached} cached, ${ty.failed} left of ${ty.sites} sites`);
+  } catch (err) {
+    console.error("site type check failed:", err);
   }
   // Where each answer's text points to its sources (source_ties_run.ts): read once from the cited answers' bodies and
   // saved, so the Data page's "points to this source" numbers never read a body. No model, no spend.

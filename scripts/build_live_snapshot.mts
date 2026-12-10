@@ -11,7 +11,9 @@
  *   - responses (every column) and the answer_codes rows of the tracker's own codes source
  *   - llm_cache rows the views read: condition groupings (cond_keys, per run), reason themes (dossier_themes, all -
  *     they are keyed by content), context-judge verdicts, question labels, written memos, parent and dictionary
- *     suggestions, examples, the question check. View payloads themselves are NOT copied: the snapshot computes them.
+ *     suggestions, examples, the question check, the site owner check and the site type check (site_type, all - one
+ *     global verdict per site - and site_type_run per run). View payloads themselves are NOT copied: the snapshot
+ *     computes them.
  *   - each run's live data revision, pinned as `snapshot_revision:<run>` (the local store reports it, so the
  *     condition groupings saved under that revision are found).
  * The app and the checks run on it with no model keys: a saved result is read, a missing one falls back exactly
@@ -124,11 +126,13 @@ for (const project of projects) {
 }
 
 // Saved model results the views read. Keyed rows carry a project or run id in the key; reason themes are keyed by
-// content alone, so all of them come (under 1 MB).
-const PREFIXES = ["cond_keys", "ctx_judge", "question_label", "brief_write", "dict_parents", "dict_suggest", "dict_examples", "prompt_health", "site_owner", "site_owner_run", "source_ties_run"];
+// content alone, so all of them come (under 1 MB); so are the site types (site_type.ts - one global verdict per site).
+// Each prefix matches "<prefix>:" exactly, so "site_type" never matches "site_type_run" or "site_owner".
+const PREFIXES = ["cond_keys", "ctx_judge", "question_label", "brief_write", "dict_parents", "dict_suggest", "dict_examples", "prompt_health", "site_owner", "site_owner_run", "site_type_run", "source_ties_run"];
+const GLOBAL_PREFIXES = ["dossier_themes", "site_type"];
 const ids = [...projectIds, ...runIds];
 let cacheRows = 0;
-for (const prefix of [...PREFIXES, "dossier_themes"]) {
+for (const prefix of [...PREFIXES, ...GLOBAL_PREFIXES]) {
   let last = "";
   let n = 0;
   for (;;) {
@@ -137,7 +141,7 @@ for (const prefix of [...PREFIXES, "dossier_themes"]) {
       where key like ${prefix + ":%"} and key > ${last} order by key limit 500`);
     if (!rows.length) break;
     last = String(rows[rows.length - 1].key);
-    const keep = prefix === "dossier_themes" ? rows : rows.filter((r) => ids.some((id) => String(r.key).includes(id)));
+    const keep = GLOBAL_PREFIXES.includes(prefix) ? rows : rows.filter((r) => ids.some((id) => String(r.key).includes(id)));
     copy("llm_cache", keep);
     n += keep.length;
   }

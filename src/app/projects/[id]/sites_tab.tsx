@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useState } from "react";
 import { siteOf } from "@/lib/engine/facts/sources";
+import { SITE_TYPES, SITE_TYPE_SHORT, UNTYPED_LABEL, type SiteType } from "@/lib/site_types";
 import { T } from "./type_scale";
 
 /**
@@ -10,9 +11,17 @@ import { T } from "./type_scale";
  * says which); a person adds a site to a brand, removes one, or assigns an often cited site nobody owns. Writes are
  * optimistic and revert when the server refuses; a write marks the dictionary dirty (onApplied) so the dashboard's
  * numbers recompute when the dialog closes.
+ *
+ * Site types (2026-12-10, lib/site_types.ts): every site also shows what kind of site it is in a small select - what
+ * a person set here, else the site check (the route says which). Changing it saves at once; a type a person set is
+ * marked, and "Use the site check" clears it. Whose site it is and what kind of site it is are separate.
  */
 
-interface SiteRow {
+interface SiteTyped {
+  type: SiteType | null;
+  typeFrom: "entered" | "check" | null;
+}
+interface SiteRow extends SiteTyped {
   site: string;
   answers: number;
   from: "entered" | "check" | "name";
@@ -26,7 +35,7 @@ interface BrandRow {
 interface SitesPayload {
   runId: string | null;
   brands: BrandRow[];
-  unclaimed: { site: string; answers: number }[];
+  unclaimed: ({ site: string; answers: number } & SiteTyped)[];
 }
 
 const FROM_TIP: Record<SiteRow["from"], string> = {
@@ -92,11 +101,42 @@ export default function SitesTab({ projectId, onApplied }: { projectId: string; 
     }
   }
 
+  /** Set (or, with null, clear) a person's type for a site: optimistic, then the truth reloaded. */
+  async function setType(site: string, type: SiteType | null, errorSlot: string) {
+    if (!data) return;
+    const prev = data;
+    const retype = <R extends { site: string } & SiteTyped>(r: R): R => (r.site === site && type ? { ...r, type, typeFrom: "entered" } : r);
+    setData({ ...data, brands: data.brands.map((b) => ({ ...b, sites: b.sites.map(retype) })), unclaimed: data.unclaimed.map(retype) });
+    setErrors((e) => ({ ...e, [errorSlot]: "" }));
+    setBusy((n) => n + 1);
+    try {
+      const r = await fetch(`/api/projects/${projectId}/sites`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "set_type", site, type }),
+      });
+      if (!r.ok) {
+        const msg = ((await r.json().catch(() => null)) as { error?: string } | null)?.error ?? "That change was not saved.";
+        setData(prev);
+        setErrors((e) => ({ ...e, [errorSlot]: msg }));
+        return;
+      }
+      await Promise.all([load(), onApplied()]);
+    } catch {
+      setData(prev);
+      setErrors((e) => ({ ...e, [errorSlot]: "That change was not saved." }));
+    } finally {
+      setBusy((n) => n - 1);
+    }
+  }
+
   function withSite(d: SitesPayload, brand: string, site: string, answers: number): SitesPayload {
+    const known = [...d.brands.flatMap((b) => b.sites), ...d.unclaimed].find((s) => s.site === site);
+    const typed: SiteTyped = known ? { type: known.type, typeFrom: known.typeFrom } : { type: null, typeFrom: null };
     return {
       ...d,
       brands: d.brands.map((b) =>
-        b.id === brand && !b.sites.some((s) => s.site === site) ? { ...b, sites: [...b.sites, { site, answers, from: "entered" }] } : b
+        b.id === brand && !b.sites.some((s) => s.site === site) ? { ...b, sites: [...b.sites, { site, answers, from: "entered", ...typed }] } : b
       ),
       unclaimed: d.unclaimed.filter((u) => u.site !== site),
     };
@@ -151,11 +191,14 @@ export default function SitesTab({ projectId, onApplied }: { projectId: string; 
                 >
                   <span className="truncate">{s.site}</span>
                   {s.answers > 0 && (
-                    <span className="shrink-0 text-ink-3">
+                    <span className="shrink-0 text-ink-3" title={`Cited in ${s.answers} ${s.answers === 1 ? "answer" : "answers"}`}>
                       {" "}
-                      - cited in {s.answers} {s.answers === 1 ? "answer" : "answers"}
+                      - <span className="hidden sm:inline">cited in </span>
+                      {s.answers}
+                      <span className="hidden sm:inline"> {s.answers === 1 ? "answer" : "answers"}</span>
                     </span>
                   )}
+                  <TypeSelect row={s} onPick={(t) => void setType(s.site, t, b.id)} />
                   <button
                     type="button"
                     aria-label={`Remove ${s.site} from ${b.name}`}
@@ -200,7 +243,8 @@ export default function SitesTab({ projectId, onApplied }: { projectId: string; 
                   <span className="text-ink-3">
                     {" "}
                     - cited in {u.answers} {u.answers === 1 ? "answer" : "answers"}
-                  </span>
+                  </span>{" "}
+                  <TypeSelect row={u} onPick={(t) => void setType(u.site, t, `u:${u.site}`)} />
                 </span>
                 <select
                   value=""
@@ -223,5 +267,35 @@ export default function SitesTab({ projectId, onApplied }: { projectId: string; 
         </div>
       )}
     </div>
+  );
+}
+
+/** What kind of site a site is: a compact select that saves on change. A type a person set is marked (a filled dot and
+ * a stronger border) and the list offers "Use the site check" to clear it. Capped in width so it never forces sideways
+ * scrolling on a phone. */
+function TypeSelect({ row, onPick }: { row: SiteTyped & { site: string }; onPick: (t: SiteType | null) => void }) {
+  const mine = row.typeFrom === "entered";
+  const tip = mine ? "Type set by your team" : row.typeFrom === "check" ? "Type found by the site check" : "No type yet";
+  return (
+    <span className="inline-flex shrink-0 items-center gap-1" title={tip}>
+      {mine && <span aria-hidden className="h-1.5 w-1.5 rounded-full bg-primary" />}
+      <select
+        value={row.type ?? ""}
+        onChange={(e) => {
+          const v = e.target.value;
+          onPick(v === "__check" ? null : (v as SiteType));
+        }}
+        aria-label={`What kind of site ${row.site} is${mine ? " (set by your team)" : ""}`}
+        className={`max-w-[9.5rem] truncate rounded-md border bg-surface px-1.5 py-0.5 text-[12px] text-ink-2 ${mine ? "border-primary" : "border-line"}`}
+      >
+        {row.type === null && <option value="">{UNTYPED_LABEL}</option>}
+        {SITE_TYPES.map((t) => (
+          <option key={t} value={t}>
+            {SITE_TYPE_SHORT[t]}
+          </option>
+        ))}
+        {mine && <option value="__check">Use the site check</option>}
+      </select>
+    </span>
   );
 }

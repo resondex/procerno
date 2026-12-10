@@ -20,7 +20,9 @@
  *
  * Besides the fixed measures, four take a parameter in the subject (fact.ts parses it):
  *  - an argument: "<subject>/arg:<code>";
- *  - a source (a site the answer cites, sources.ts): "<subject>/src:<site>" - never with an argument, allowed with a
+ *  - a source (a site the answer cites, sources.ts): "<subject>/src:<site>" - or a site type in the same slot,
+ *    "<subject>/src:type:<type>" ("type:none" = untyped; lib/site_types.ts - a site never holds a colon) for the
+ *    cites_type measures - never with an argument, allowed with a
  *    condition ("ai/src:<site>/cond:<units>", cond_cites);
  *  - a condition: "<subject>/cond:<units>[>to:<key>][>card:<name key>][@<slice>]" (layer 1's statements);
  *  - a slice: "ai/slice:<slice>" (slices.ts) - the share of the scope's answers in the slice.
@@ -32,6 +34,7 @@
 import type { AnswerFact, AnswerFactSet, QuestionType } from "./answer_facts";
 import { QUESTION_TYPES } from "./basics";
 import { famTokens } from "../brand_family";
+import { typeOfSrc } from "../../site_types";
 
 /* ------------------------------- floors ------------------------------- */
 
@@ -331,6 +334,12 @@ const argues = (f: AnswerFact, c: MeasureCtx) => !!c.arg && (f.args ?? []).inclu
 const cited = (f: AnswerFact) => (f.sources?.length ?? 0) > 0;
 /** The answer cites the measure's site. */
 const citesSite = (f: AnswerFact, c: MeasureCtx) => !!c.src && !!f.sources?.some((s) => s.site === c.src);
+/** The answer cites at least one site of the measure's site type ("type:<type>" in the source slot; "type:none" = a
+ * site with no type). A source slot that is not a type reads nothing. */
+const citesType = (f: AnswerFact, c: MeasureCtx) => {
+  const t = typeOfSrc(c.src);
+  return t !== undefined && !!f.sources?.some((s) => (s.type ?? null) === t);
+};
 /** The answer's text is readable for source ties (source_ties.ts): it cites something and points with marks or links. */
 const readable = (f: AnswerFact) => cited(f) && !!f.ties && f.ties.style !== "none";
 /** Where the subject brand(s) the answer names are found in its text (only those found on a line). */
@@ -569,6 +578,19 @@ export const MEASURES: readonly Measure[] = [
     hit: citesSite,
     print: "whole",
   },
+  /* -- site types (lib/site_types.ts): the source slot names a type ("type:<type>"); same bases as the site ones. -- */
+  { id: "cites_type", name: "Cites a site of this type", subject: "ai", src: true, legal: ALL_NAMES, base: cited, hit: citesType, print: "whole" },
+  { id: "cites_type_when_picked", name: "Cites a site of this type, when the brand is the pick", subject: "brand", src: true, legal: PICK_TYPES, base: (f, c) => cited(f) && picks(f, c), hit: citesType, print: "whole" },
+  {
+    id: "cites_type_when_other_picked",
+    name: "Cites a site of this type, when another brand in analysis is the pick",
+    subject: "brand",
+    src: true,
+    legal: PICK_TYPES,
+    base: (f, c) => cited(f) && inAnalysisPick(f) && !picks(f, c),
+    hit: citesType,
+    print: "whole",
+  },
   { id: "cites_site_of", name: "Cites the brand's own site", subject: "brand", legal: ALL_NAMES, base: cited, hit: (f, c) => !!f.sources?.some((s) => s.owners.some((o) => isSubj(c, o))), print: "whole" },
   { id: "cites_a_brand_site", name: "Cites a brand's own site", subject: "ai", legal: ALL_NAMES, base: cited, hit: (f) => !!f.sources?.some((s) => s.owners.length > 0), print: "whole" },
 
@@ -784,6 +806,9 @@ export interface DataMeasure {
   arg?: boolean;
   /** Reads a source (the site chosen, or the row's site). */
   src?: boolean;
+  /** Reads a site type (the row's or column's site type, else the most cited type); passed to the book in the source
+   * slot as "type:<type>". Never with `src`. */
+  stype?: boolean;
   label: string;
   group: string;
   /** What it counts and out of what, in plain words. */
@@ -881,6 +906,9 @@ export const DATA_MEASURES: readonly DataMeasure[] = [
   { ...dm("cites", "cites", "ai", "Sources", "Cites this source", "Of the answers that cite at least one source, the share that cite this site."), src: true },
   { ...dm("cites_when_picked", "cites_when_picked", "brand", "Sources", "Cites this source, when the brand is the pick", "Of the answers that cite at least one source and pick the brand, the share that cite this site."), src: true },
   { ...dm("cites_when_other_picked", "cites_when_other_picked", "brand", "Sources", "Cites this source, when another brand is the pick", "Of the answers that cite at least one source and pick another brand in analysis, the share that cite this site."), src: true },
+  { ...dm("cites_type", "cites_type", "ai", "Sources", "Cites a site of this type", "Of the answers that cite at least one source, the share that cite at least one site of this type."), stype: true },
+  { ...dm("cites_type_when_picked", "cites_type_when_picked", "brand", "Sources", "Cites a site of this type, when the brand is the pick", "Of the answers that cite at least one source and pick the brand, the share that cite at least one site of this type."), stype: true },
+  { ...dm("cites_type_when_other_picked", "cites_type_when_other_picked", "brand", "Sources", "Cites a site of this type, when another brand is the pick", "Of the answers that cite at least one source and pick another brand in analysis, the share that cite at least one site of this type."), stype: true },
   dm("cites_site_of", "cites_site_of", "brand", "Sources", "Cites the brand's own site", "Of the answers that cite at least one source, the share that cite the brand's own site."),
   dm("cites_a_brand_site", "cites_a_brand_site", "ai", "Sources", "Cites a brand's own site", "Of the answers that cite at least one source, the share that cite the own site of any brand in analysis."),
   { ...dm("cites_in_text", "cites_in_text", "ai", "Sources", "Points to this source in the text", "Of the answers that cite at least one source and point to their sources in the text, the share that point to this site next to what they say. Answers that only list their sources are left out."), src: true },

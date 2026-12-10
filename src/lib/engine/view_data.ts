@@ -8,6 +8,8 @@ import { RESOLVE_VERSION, expandCoNamed, writtenNames } from "./brand_resolve";
 import { ENGINES, engineFacets, type EngineFacets } from "./providers";
 import type { ConditionKeysCache } from "./condition_groups";
 import { loadSiteOwnerInputs, siteOwnerStamp, type SiteOwnerLoad } from "./site_owner";
+import { loadSiteTypeInputs, siteTypeStamp } from "./site_type";
+import type { SiteType } from "../site_types";
 import { readRunTiesRaw, sourceTiesStamp } from "./source_ties_run";
 import type { StoredRunTies } from "./facts/source_ties";
 import type { OwnReads } from "./facts/own_reads";
@@ -57,6 +59,10 @@ export interface ViewData {
    * entered and the run's saved model check, resolved to entry ids - loaded only for views that opt in
    * (ViewExtras.siteOwners); absent = the name match alone. */
   siteOwners?: SiteOwnerLoad;
+  /** What kind of site each cited site is (lib/site_types.ts): what a person entered, else the run's saved model check
+   * (site_type.ts), resolved - loaded only for views that opt in (ViewExtras.siteTypes); absent = types not read (a
+   * source carries no `type`); a site missing from the map is untyped. */
+  siteTypes?: Record<string, SiteType>;
   /** The run's saved source ties (source_ties_run.ts: which sources each answer's text points to and where each rule
    * sits) - loaded only for views that opt in (ViewExtras.sourceTies); absent or null = unknown (no saved row). */
   sourceTies?: StoredRunTies | null;
@@ -86,6 +92,9 @@ export interface ViewExtras {
   /** The site owners a person entered and the run's saved model check (site_owner.ts) - only for views that read
    * whose own site a source is (the workbench). Their stamp rides the key (siteOwnerStamp). */
   siteOwners?: boolean;
+  /** The site types a person entered and the run's saved type check (site_type.ts) - only for views that read what
+   * kind of site a source is (the workbench). Their stamp rides the key (siteTypeStamp). */
+  siteTypes?: boolean;
   /** The run's saved source ties (source_ties_run.ts) - only for views that read them (the workbench). The saved
    * row's hash rides the key (sourceTiesStamp); one cache read, never the answers' bodies. */
   sourceTies?: boolean;
@@ -504,6 +513,7 @@ export async function loadViewData(
     ...(codeGroups !== undefined && { codeGroups }),
   };
   if (opts.siteOwners) data.siteOwners = await loadSiteOwnerInputs(project, run.id, dictionary);
+  if (opts.siteTypes) data.siteTypes = await loadSiteTypeInputs(project.id, run.id);
   if (opts.sourceTies) data.sourceTies = (await readRunTiesRaw(project.id, run.id, source, await cachedRunRevision(run.id))).row;
   if (opts.ownReads) data.ownReads = await loadOwnReads(project, run.id, dictionary);
   if (opts.judge) {
@@ -576,6 +586,7 @@ export async function cachedView<T>(
   if (opts.codeGroups) extras.push(codeGroups);
   if (opts.judge) extras.push(`ctx:${CONTEXT_JUDGE_VERSION}:${CONTEXT_JUDGE_MODEL}`);
   if (opts.siteOwners) extras.push(siteStamp);
+  if (opts.siteTypes) extras.push(await siteTypeStamp(project.id, run.id));
   if (opts.sourceTies) extras.push(await sourceTiesStamp(project.id, run.id, source, rev));
   if (opts.ownReads) extras.push(await ownReadsStamp(project.id));
   extras.push(...reasonCodesStamp(project));

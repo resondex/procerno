@@ -18,8 +18,9 @@
  *         the longer matched form, then the entry id. The name match gives one owner at most.
  *    Owners are always brands in analysis (the tracker included), in board order; any other id is dropped.
  *
- * Pure and browser-safe: no imports.
+ * Pure and browser-safe: no runtime imports.
  */
+import type { SiteType } from "../../site_types";
 
 export interface SourceRef {
   /** The site, e.g. "nerdwallet.com". */
@@ -29,6 +30,9 @@ export interface SourceRef {
   /** The answer's text points to it on a line that is not a footer of links (source_ties.ts): true / false when the
    * tie style is readable (marks or links); absent when it is "none" or unknown. */
   used?: boolean;
+  /** What kind of site it is (lib/site_types.ts): set only when the view loaded the site types (null = untyped);
+   * absent otherwise. Independent of `owners`. */
+  type?: SiteType | null;
 }
 
 /** Where a site's owners come from (siteOwnerResolver); null = nobody's by every rule. */

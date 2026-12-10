@@ -2,7 +2,7 @@ import { R, decodeFacts, type WorkbenchView } from "@/lib/engine/workbench_rows"
 import { DATA_POOL_BY_KEY, type DataPoolKey } from "@/lib/engine/facts/measure_book";
 import { STATION_LABEL } from "@/lib/engine/views";
 import { QUESTION_TYPE_LABEL } from "./question_types";
-import { DIM_NOUN, MEASURES, illegalReason, mLabel, mTip, presentPools, resolveSettings, type DimKey, type MeasureDef, type PivotSettings } from "./pivot_compute";
+import { DIM_NOUN, MEASURES, hasSiteTypes, presentSiteTypes, siteTypeName, illegalReason, mLabel, mTip, presentPools, resolveSettings, type DimKey, type MeasureDef, type PivotSettings } from "./pivot_compute";
 import { LIBRARY, LIB_BY_ID, entryAvailable, type LibEntry } from "./table_library";
 import { MODE_LABEL, TIER_LABEL } from "./view_parts";
 
@@ -146,6 +146,9 @@ const MEASURE_WORDS: Record<string, string[]> = {
   cites: ["source", "citation", "cited", "website", "site", "link"],
   cites_any: ["source", "citation", "cites", "links"],
   cites_site_of: ["own site", "website", "homepage", "official site"],
+  cites_type: ["site type", "type of site", "kind of site", "publisher", "retailer", "forum", "review site", "news", "comparison"],
+  cites_type_when_picked: ["site type", "kind of site", "publisher", "retailer", "forum", "review site", "news", "comparison"],
+  cites_type_when_other_picked: ["site type", "kind of site", "publisher", "retailer", "forum", "review site", "news", "comparison"],
   routed_category: ["routes to the category"],
   habit_stick: ["sticks", "loyal", "habit"],
   habit_switch: ["switch", "switches"],
@@ -499,6 +502,37 @@ export function buildSearchIndex(data: WorkbenchView | null, brandName: string, 
     });
   }
 
+  // Site types (lib/site_types.ts): each kind of site the cited sites carry ("publisher" finds Specialist publications),
+  // opening the types table with the type highlighted - only when some cited site has a type.
+  const typesEntry = LIB_BY_ID.get("sources_types");
+  if (typesEntry && entryAvailable(typesEntry, data)) {
+    const TYPE_WORDS: Record<string, string[]> = {
+      company: ["company site", "brand site", "own site", "official site", "homepage", "vendor site"],
+      retail: ["retailer", "retail", "store", "shop", "marketplace", "deal", "coupon", "cashback", "reseller"],
+      specialist: ["publisher", "publication", "trade press", "magazine", "editorial", "media", "review", "guide"],
+      news: ["news", "newspaper", "press", "media", "outlet", "portal"],
+      comparison: ["comparison", "compare", "review site", "rating", "ranking", "reviews"],
+      community: ["forum", "community", "social", "reddit", "video", "question and answer", "user posts"],
+      official: ["official", "government", "regulator", "association", "university", "institution"],
+      small: ["blog", "small site", "independent", "blogger"],
+      other: ["other"],
+      none: ["not typed", "untyped", "unknown"],
+    };
+    for (const t of presentSiteTypes(data)) {
+      const name = siteTypeName(t);
+      add({
+        id: `st:${t}`,
+        kind: "source",
+        title: `${name} beside the other kinds of site`,
+        desc: `How often the AI cites each kind of site when buyers ask which to get, ${name.toLowerCase()} highlighted.`,
+        open: { entry: "sources_types", focus: { dim: "sitetype", match: name } },
+        names: [name],
+        keys: TYPE_WORDS[t] ?? [],
+        words: ["site type", "type of site", "kind of site", "source", "citation", "cited", "website", "site"],
+      });
+    }
+  }
+
   // Numbers (measures): each opened in the first question type that asks it.
   const seen = new Set<string>();
   const poolOrder: DataPoolKey[] = has("what_to_buy") ? ["what_to_buy", ...present.filter((p) => p !== "what_to_buy")] : present;
@@ -509,7 +543,8 @@ export function buildSearchIndex(data: WorkbenchView | null, brandName: string, 
     const key = `${name}|${pool}`;
     if (seen.has(key)) continue;
     seen.add(key);
-    const row: DimKey = m.src ? "source" : m.brand ? "brand" : bestRow(data, pool);
+    if (m.stype && !hasSiteTypes(data)) continue;
+    const row: DimKey = m.src ? "source" : m.stype ? "sitetype" : m.brand ? "brand" : bestRow(data, pool);
     const title = `${name} - ${QUESTION_TYPE_LABEL[pool]} questions`;
     add({
       id: `m:${m.id}`,

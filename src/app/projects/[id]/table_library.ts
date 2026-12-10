@@ -1,6 +1,6 @@
 import { decodeFacts, R, type WorkbenchView } from "@/lib/engine/workbench_rows";
 import type { DataPoolKey } from "@/lib/engine/facts/measure_book";
-import { resolveSettings, type DimKey, type PivotSettings } from "./pivot_compute";
+import { hasSiteTypes, resolveSettings, type DimKey, type PivotSettings } from "./pivot_compute";
 
 /**
  * The Data page's table library (2026-11-11, ratified from the clickable
@@ -31,6 +31,8 @@ export interface LibEntry {
   keywords?: string[];
   /** Shown only when some answer in its group points to its sources in the text (source_ties.ts). */
   needsTies?: boolean;
+  /** Shown only when some cited site in the payload has a type (lib/site_types.ts). */
+  needsTypes?: boolean;
 }
 
 /** The builder's entry: highlighted once any control is changed by hand. */
@@ -141,6 +143,15 @@ export const LIBRARY: LibEntry[] = [
   { ...piv("sources_recommendations", "Sources", "Sources behind each brand's recommendations", "what_to_buy", ["recommended", "rec_sourced"], "brand", "none",
     "How often the AI recommends each brand, beside how often a line naming the brand points to a source - only answers that point to their sources in the text and name the brand where we can find it count for the second number.",
     ["source", "sources", "citation", "recommendation", "recommended", "evidence", "backed", "brand"]), needsTies: true },
+  { ...piv("sources_types", "Sources", "Types of site the AI cites", "what_to_buy", ["cites_type"], "sitetype", "none",
+    "How often the AI cites each kind of site - company sites, retailers, publications, news, comparison sites, forums, official bodies - when buyers ask which to get, out of the answers that cite at least one source.",
+    ["site type", "type of site", "kind of site", "publisher", "publication", "media", "retailer", "retail", "deal", "forum", "community", "social", "review site", "comparison", "news", "official", "government", "company site", "blog", "source", "citation"]), needsTypes: true },
+  { ...piv("sources_types_vendor", "Sources", "Types of site by AI company", "what_to_buy", ["cites_type"], "sitetype", "vendor",
+    "The kinds of site each AI company's assistants cite when buyers ask which to get, out of the answers that cite at least one source.",
+    ["site type", "type of site", "kind of site", "publisher", "retailer", "forum", "review site", "comparison", "news", "ai company", "vendor", "source", "citation"]), needsTypes: true },
+  { ...piv("sources_types_picked", "Sources", "Types of site when you are picked, and when a rival is", "what_to_buy", ["cites_type_when_picked", "cites_type_when_other_picked"], "sitetype", "none",
+    "The kinds of site the AI cites in the answers that pick you, beside the answers that pick another brand - out of those answers that cite at least one source.",
+    ["site type", "type of site", "kind of site", "publisher", "retailer", "forum", "review site", "comparison", "news", "win", "lose", "picked", "source", "citation"]), needsTypes: true },
   piv("sources_engine", "Sources", "How often each assistant cites a source", "what_to_buy", ["cites_any"], "engine", "none",
     "Of the answers from assistants that search the web, how often each cites at least one source.",
     ["source", "citation", "cites", "search", "web", "links", "assistant"]),
@@ -199,6 +210,7 @@ export function entryAvailable(e: LibEntry, data: WorkbenchView | null): boolean
   if (e.needsTies) {
     if (!poolHasTies(data, e.pool)) return false;
   }
+  if (e.needsTypes && !hasSiteTypes(data)) return false;
   const s = entrySettings(e);
   const r = resolveSettings(s, data);
   return (

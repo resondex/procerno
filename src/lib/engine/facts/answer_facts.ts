@@ -23,6 +23,8 @@
  *  - the sites it cites (`sources`, sources.ts): null when the assistant does not search, else one entry per
  *    distinct site with the brands in analysis whose own site it is (what a person entered, else the saved model
  *    check - both in `data.siteOwners` when the view loads them - else the name match);
+ *    each source also carries its type (`type`, lib/site_types.ts) when the view loads the site types
+ *    (`data.siteTypes`); absent otherwise;
  *  - where its text points to those sites (`ties`, each source's `used`, each rule's `at`, the deciding quote's
  *    `quoteAt` - source_ties.ts), read from the run's saved row (`data.sourceTies`, source_ties_run.ts) when the view
  *    loads it; absent = unknown.
@@ -412,6 +414,10 @@ export function buildAnswerFacts(data: ViewData, opts: BuildOptions = {}): Answe
   // for a view that opts into siteOwners), else the name match - over the brands in analysis, the tracker included.
   const siteOwners = siteOwnerResolver(siteBoard(project.brand, dictionary, targetKey), targetKey, data.siteOwners ?? {});
   const ownersOf = (site: string) => siteOwners(site).owners;
+  // What kind of site it is (lib/site_types.ts) - only when the view loads the types: each source then carries its
+  // type (null = untyped); otherwise a source carries no `type` at all, so views that do not read types are unchanged.
+  const siteTypes = data.siteTypes;
+  const typed = (xs: SourceRef[]): SourceRef[] => (siteTypes ? xs.map((x) => ({ ...x, type: siteTypes[x.site] ?? null })) : xs);
 
   const facts: AnswerFact[] = [];
   for (const c of data.codes) {
@@ -588,7 +594,7 @@ export function buildAnswerFacts(data: ViewData, opts: BuildOptions = {}): Answe
       pairings,
       rules,
       conds: null,
-      sources: facets.mode === "search" ? sourcesOf(at.citations, ownersOf) : null,
+      sources: facets.mode === "search" ? typed(sourcesOf(at.citations, ownersOf)) : null,
       quote: c.quote ?? "",
     };
   }

@@ -18,7 +18,8 @@
  * Opus write (~6 cents) - so a deploy that changed no brief wording warms
  * written for $0, and a wording deploy pays what the first click would
  * have. Pass --no-written to skip that part. Before the passes it runs the site owner check on each tracker's
- * shown run (site_owner.ts prewarmSiteOwners): never-checked sites cost one gpt-6-luna call per ~40 (pennies); and it
+ * shown run (site_owner.ts prewarmSiteOwners): never-checked sites cost one gpt-6-luna call per ~40 (pennies); the
+ * site type check (site_type.ts prewarmSiteTypes): never-typed sites, same price, a type shared by every tracker; and it
  * saves where each answer's text points to its sources (source_ties_run.ts prewarmSourceTies - no model, no spend).
  */
 import fs from "node:fs";
@@ -67,6 +68,28 @@ for (const project of projects) {
     if (w.failed > 0) process.exitCode = 1;
   } catch (e) {
     console.log(`[sites] ${project.brand}: FAILED (${e instanceof Error ? e.message.slice(0, 80) : e})`);
+    process.exitCode = 1;
+  }
+}
+
+// What kind of site each cited site is (site_type.ts), also BEFORE the view passes: the workbench's key carries the
+// run's type snapshot. SPENDS on never-typed sites (views:site_type, pennies); a type is global, so a site typed for
+// any tracker is a cache hit.
+const { prewarmSiteTypes } = await import(process.cwd() + "/src/lib/engine/site_type.ts");
+for (const project of projects) {
+  const source = await store.getCodesSource(project.id);
+  if (!source) continue;
+  const runs = await store.listRuns(project.id);
+  let run = runs.find((r: { status: string }) => r.status === "complete") ?? null;
+  if (!run) for (const r of runs) if ((await store.countAnswerCodes(r.id, source)) > 0) { run = r; break; }
+  if (!run) continue;
+  const t0 = Date.now();
+  try {
+    const w = await prewarmSiteTypes(run, project, { deadlineMs: Date.now() + 5 * 60 * 1000 });
+    console.log(`[types] ${project.brand}: ${w.judged} judged, ${w.cached} already typed, ${w.failed} left, of ${w.sites} sites (${((Date.now() - t0) / 1000).toFixed(1)}s)`);
+    if (w.failed > 0) process.exitCode = 1;
+  } catch (e) {
+    console.log(`[types] ${project.brand}: FAILED (${e instanceof Error ? e.message.slice(0, 80) : e})`);
     process.exitCode = 1;
   }
 }

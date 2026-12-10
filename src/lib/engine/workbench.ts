@@ -4,6 +4,7 @@ import { roleOf } from "./view_types";
 import { buildAnswerFacts, type AnswerFact } from "./facts/answer_facts";
 import { VERDICT_FIELDS, VERDICT_VALUES } from "./facts/basics";
 import { dataPoolOf } from "./facts/measure_book";
+import { SITE_TYPES } from "../site_types";
 import { cachedView, coreOf, facetsOf, requestOf, type ViewData, type ViewRequest } from "./view_data";
 import type { WbBrand, WbEngine, WbFact, WbPrompt, WorkbenchView } from "./workbench_rows";
 import type { Project, Run } from "../types";
@@ -30,7 +31,8 @@ export type { WbBrand, WbEngine, WbFact, WbPrompt, WorkbenchView } from "./workb
  *  - price: null = not a price question, else [0 a rival / 1 only your own option / 2 nowhere (ruling 3), the rivals
  *    it recommends instead];
  *  - sources: null = the assistant does not search, else the indexes into `sources` of the sites it cites (one per
- *    distinct site, facts/sources.ts); `sourceOwner` says whose own site each is (none, one or several brands);
+ *    distinct site, facts/sources.ts); `sourceOwner` says whose own site each is (none, one or several brands) and
+ *    `sourceType` what kind of site each is (an index into SITE_TYPES, -1 = untyped; lib/site_types.ts);
  *  - ties: null = the answer cites nothing or the run has no saved source ties (source_ties_run.ts), else [style 0
  *    none / 1 marks / 2 links, the cited sites its text points to next to a claim, the sites the deciding sentence's
  *    line points to (null = not located), the sites the pick's lines point to (null = no pick, or the pick not found
@@ -142,6 +144,9 @@ export function computeWorkbench(data: ViewData, request: ViewRequest = {}): Wor
   const sources = [...srcCount.keys()].sort((a, b) => (srcCount.get(b) ?? 0) - (srcCount.get(a) ?? 0) || a.localeCompare(b));
   const srcIdx = new Map(sources.map((x, i) => [x, i]));
   const sourceOwner = sources.map((x) => (srcOwner.get(x) ?? []).map((o) => brandIdx.get(o)).filter((i): i is number => i !== undefined));
+  // What kind of site each is (lib/site_types.ts), when the view loaded the types: an index into SITE_TYPES, -1 =
+  // untyped. Absent from the payload when the types were not loaded.
+  const sourceType = data.siteTypes ? sources.map((x) => (data.siteTypes![x] ? SITE_TYPES.indexOf(data.siteTypes![x]) : -1)) : null;
 
   const responseIds: string[] = [];
   const facts: WbFact[] = set.facts.map((f) => {
@@ -209,6 +214,7 @@ export function computeWorkbench(data: ViewData, request: ViewRequest = {}): Wor
     args,
     sources,
     sourceOwner,
+    ...(sourceType ? { sourceType } : {}),
     responseIds,
     facts,
   };
@@ -232,8 +238,11 @@ export function computeWorkbench(data: ViewData, request: ViewRequest = {}): Wor
 // sourceTies extra).
 // wb11 (2026-11-19): each brand's lines (found or not) and the sites they point to, and the pick's - the "its
 // recommendation / its pick has a source" numbers (rec_sourced, rec_cites, pick_sourced, pick_cites).
-const WORKBENCH_VERSION = "wb11";
+// wb12 (2026-12-10): what kind of site each cited site is (lib/site_types.ts: entered, else the saved check in
+// site_type.ts) - the Data page's Site type dimension and the cites_type numbers; both type records ride the key
+// (cachedView's siteTypes extra).
+const WORKBENCH_VERSION = "wb12";
 export function computeWorkbenchCached(run: Run, project: Project, request: ViewRequest = {}): Promise<WorkbenchView | null> {
   const r = requestOf(request);
-  return cachedView("workbench", WORKBENCH_VERSION, run, project, (d) => computeWorkbench(d, r), { judge: true, setupDecision: true, siteOwners: true, sourceTies: true }, r);
+  return cachedView("workbench", WORKBENCH_VERSION, run, project, (d) => computeWorkbench(d, r), { judge: true, setupDecision: true, siteOwners: true, siteTypes: true, sourceTies: true }, r);
 }
