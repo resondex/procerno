@@ -107,11 +107,14 @@ export const QUESTION_LABEL_MODEL = pick("QUESTION_LABEL_MODEL", "gpt-6-luna");
  * judgment, so luna; OpenAI-only (a non-gpt value makes the check a no-op). Part of the per-site verdict cache key
  * and of the source views' key. */
 export const SITE_OWNER_MODEL = pick("SITE_OWNER_MODEL", "gpt-6-luna");
-/** What kind of site a cited site is (site_type.ts, ty1, 2026-12-10): one batched call per 40 never-typed sites, no
- * tracker context - a site's type is the same on every tracker. Tested on the 200 most cited sites (gpt-6-luna,
- * reasoning off: 95% the same type on three runs, 91% matching a hand key). OpenAI-only (a non-gpt value makes the
- * check a no-op). Part of the per-site verdict cache key and of the workbench view's key. */
-export const SITE_TYPE_MODEL = pick("SITE_TYPE_MODEL", "gpt-6-luna");
+/** What kind of site a cited site is (site_type.ts, ty2, 2026-12-10): three calls per 40 never-typed sites, no
+ * tracker context - a site's type is the same on every tracker. gpt-6-sol, not luna: run the way live runs (each
+ * call holds one tracker's sites) luna called the big publications of a field general news (13 of 55 hand-typed
+ * specialist publications on two trackers, five unanimously); sol kept all 55 as publications or comparison sites
+ * and matched the hand key on 93% against 86% (~/Documents/procerno_eval/site_types_fix_2026-12-10/, round 4).
+ * About a tenth of a cent a site, once. OpenAI-only (a non-gpt value makes the check a no-op). Part of the per-site
+ * verdict cache key and of the workbench view's key. */
+export const SITE_TYPE_MODEL = pick("SITE_TYPE_MODEL", "gpt-6-sol");
 /** Which kind a Scan prompt is (prompt_kind.ts, 2026-12-07): asked only for the prompts the mechanical reading
  * cannot place, one cached verdict per prompt text. A bounded classification, so luna; OpenAI-only. Part of the
  * verdict cache key. Not yet measured on real prompts. */

@@ -74,7 +74,7 @@ for (const project of projects) {
 }
 
 // What kind of site each cited site is (site_type.ts), also BEFORE the view passes: the workbench's key carries the
-// run's type snapshot. SPENDS on never-typed sites (views:site_type, pennies); a type is global, so a site typed for
+// run's type snapshot. SPENDS on never-typed sites (views:site_type, gpt-6-sol, about 30 cents for a tracker of new sites); a type is global, so a site typed for
 // any tracker is a cache hit.
 const { prewarmSiteTypes } = await import(process.cwd() + "/src/lib/engine/site_type.ts");
 for (const project of projects) {

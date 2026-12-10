@@ -7,9 +7,9 @@
  *   npx tsx scripts/warm_site_types.mts --dry Jira       # trackers whose brand contains an argument
  *   npx tsx scripts/warm_site_types.mts Jira Netflix     # SPENDS
  *
- * SPENDS: sites cited by at least three answers with no saved type go to SITE_TYPE_MODEL (default gpt-6-luna) in
+ * SPENDS: sites cited by at least three answers with no saved type go to SITE_TYPE_MODEL (default gpt-6-sol) in
  * three passes, each a different mix of ~40 sites per call - three calls per ~40 sites, and the type is the one two
- * passes agree on - pennies a tracker, ledger purpose views:site_type. Needs a per-run go like every API spend; a live
+ * passes agree on - about 30 cents a tracker, ledger purpose views:site_type. Needs a per-run go like every API spend; a live
  * run needs at least one brand argument. A type is the same on every tracker (one global verdict per site), so a site
  * typed for one tracker is never sent again for another, and a rerun on a typed tracker makes no call. A live run also
  * writes the run's type snapshot, which re-keys the Data page's workbench view once.
