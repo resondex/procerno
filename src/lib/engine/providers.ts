@@ -5,7 +5,17 @@ import { matchKey } from "../brand_key";
 
 import { logCost, withCostContext } from "../cost_log";
 import { fromAnthropicUsage, fromChatUsage, fromResponsesBody, totalInput } from "./usage";
-import { anthropicWebSearchTool, openaiSearchBody, searchQueriesFromAnthropic, searchQueriesFromResponses } from "./search_requests";
+import {
+  anthropicWebSearchTool,
+  citedPassagesFromAnthropic,
+  openaiSearchBody,
+  searchPagesFromAnthropic,
+  searchPagesFromPerplexity,
+  searchPagesFromResponses,
+  searchQueriesFromAnthropic,
+  searchQueriesFromResponses,
+} from "./search_requests";
+import type { CitedPassage, SearchPage } from "../types";
 
 export interface ExtractionContext {
   targetBrand: string;
@@ -403,6 +413,11 @@ export async function completeWithEngine(
    * queries; Anthropic web_search inputs - unverified); null = none
    * reported (instinct engines, Perplexity). */
   searchQueries: string[] | null;
+  /** Pages the answer's searches returned or opened, cited or not (OpenAI action sources and opened pages,
+   * Anthropic web_search results, Perplexity search_results); null = none (instinct engines, Gemini, Grok). */
+  searchPages: SearchPage[] | null;
+  /** The passage each Claude citation quoted; null for every other vendor and for answers with no citation. */
+  citedPassages: CitedPassage[] | null;
   /** Vendor-reported token usage for the answer call - the raw material
    * of the staff financials view. null when a vendor omits it. */
   usage: { input: number | null; output: number | null };
@@ -463,6 +478,8 @@ export async function completeWithEngine(
             ? usage.server_tool_use?.web_search_requests ?? 0
             : null,
         searchQueries: engine.mode === "search" ? searchQueriesFromAnthropic(res.content) : null,
+        searchPages: engine.mode === "search" ? searchPagesFromAnthropic(res.content) : null,
+        citedPassages: engine.mode === "search" ? citedPassagesFromAnthropic(res.content) : null,
       };
     }
     if (engine.mode === "search" && !engine.baseURL) {
@@ -504,6 +521,8 @@ export async function completeWithEngine(
         citations: urls.size > 0 ? [...urls] : null,
         searchCount: billed.searches,
         searchQueries: searchQueriesFromResponses(output),
+        searchPages: searchPagesFromResponses(output),
+        citedPassages: null,
       };
     }
     const c = engine.baseURL ? compatClient(engine) : client();
@@ -535,6 +554,9 @@ export async function completeWithEngine(
       citations: citations && citations.length > 0 ? citations : null,
       searchCount: null,
       searchQueries: null,
+      // Perplexity's search_results; null for every other chat-completions vendor (none sends the field).
+      searchPages: searchPagesFromPerplexity(res),
+      citedPassages: null,
     };
   }));
 }

@@ -119,6 +119,8 @@ export async function collectStaged(run: Run, staged: Prompt, deadline: number):
           coderModel: null,
           searchCount: res.searchCount,
           searchQueries: res.searchQueries,
+          searchPages: res.searchPages,
+          citedPassages: res.citedPassages,
           inputTokens: res.usage.input,
           outputTokens: res.usage.output,
           text: res.text,

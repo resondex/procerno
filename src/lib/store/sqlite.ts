@@ -21,8 +21,20 @@ import type {
   Sample,
   SetupDraft,
   Store,
+  SearchPage,
+  CitedPassage,
 } from "../types";
 import { codingColumns } from "../coding_columns";
+import {
+  CITED_PASSAGE_COLUMNS,
+  SEARCH_PAGE_COLUMNS,
+  citedPassageRows,
+  groupCitedPassages,
+  groupSearchPages,
+  searchPageRows,
+  type CitedPassageRow,
+  type SearchPageRow,
+} from "../search_capture";
 import { ANSWER_CODE_COLUMNS, ANSWER_CODE_DDL, answerCodesFromRow, answerCodesToRow } from "../answer_codes";
 import { matchKey } from "../brand_key";
 
@@ -599,6 +611,34 @@ function createDb(): Database.Database {
     queries TEXT NOT NULL
   )`);
   db.exec("CREATE INDEX IF NOT EXISTS idx_response_search_queries_run ON response_search_queries(run_id)");
+  // The pages each search returned or opened, and Claude's cited passages (2026-12-10, capture only): their own
+  // tables for the same reason - no responses row changes, so the run revision does not move.
+  db.exec(`CREATE TABLE IF NOT EXISTS response_search_pages (
+    response_id TEXT NOT NULL,
+    run_id TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    search INTEGER NOT NULL,
+    pos INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    url TEXT NOT NULL,
+    title TEXT,
+    date TEXT,
+    snippet TEXT,
+    PRIMARY KEY (response_id, seq)
+  )`);
+  db.exec("CREATE INDEX IF NOT EXISTS idx_response_search_pages_run ON response_search_pages(run_id)");
+  db.exec(`CREATE TABLE IF NOT EXISTS response_cited_passages (
+    response_id TEXT NOT NULL,
+    run_id TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    url TEXT NOT NULL,
+    title TEXT,
+    passage TEXT NOT NULL,
+    start_pos INTEGER NOT NULL,
+    end_pos INTEGER NOT NULL,
+    PRIMARY KEY (response_id, seq)
+  )`);
+  db.exec("CREATE INDEX IF NOT EXISTS idx_response_cited_passages_run ON response_cited_passages(run_id)");
   db.exec(
     "INSERT OR IGNORE INTO staff_users (email) VALUES ('tyler@resondex.com')"
   );
@@ -746,6 +786,39 @@ function writeMentions(
   });
 }
 
+/** Replace one answer's stored search pages and/or cited passages (null / empty = none). Caller holds the transaction. */
+function writeSearchCapture(
+  db: ReturnType<typeof getDb>,
+  responseId: string,
+  runId: string,
+  pages: SearchPage[] | null | undefined,
+  passages: CitedPassage[] | null | undefined,
+  which: { pages: boolean; passages: boolean }
+): void {
+  if (which.pages) {
+    db.prepare("DELETE FROM response_search_pages WHERE response_id = ?").run(responseId);
+    const rows = searchPageRows(responseId, runId, pages);
+    if (rows.length > 0) {
+      const stmt = db.prepare(
+        `INSERT INTO response_search_pages (${SEARCH_PAGE_COLUMNS.join(", ")})
+         VALUES (${SEARCH_PAGE_COLUMNS.map(() => "?").join(", ")})`
+      );
+      for (const r of rows) stmt.run(...SEARCH_PAGE_COLUMNS.map((k) => r[k]));
+    }
+  }
+  if (which.passages) {
+    db.prepare("DELETE FROM response_cited_passages WHERE response_id = ?").run(responseId);
+    const rows = citedPassageRows(responseId, runId, passages);
+    if (rows.length > 0) {
+      const stmt = db.prepare(
+        `INSERT INTO response_cited_passages (${CITED_PASSAGE_COLUMNS.join(", ")})
+         VALUES (${CITED_PASSAGE_COLUMNS.map(() => "?").join(", ")})`
+      );
+      for (const r of rows) stmt.run(...CITED_PASSAGE_COLUMNS.map((k) => r[k]));
+    }
+  }
+}
+
 /** prompts.repeats (2026-12-07) rides a prompt only when set, so a prompt with no own count is byte-identical to
  * before in every payload that carries it (SELECT * returns the column as null). */
 function withOwnRepeats<T extends { repeats?: number | null }>(p: T): T {
@@ -844,6 +917,20 @@ export const sqliteStore: Store = {
       }
     }
     return out;
+  },
+
+  async listSearchPages(runId) {
+    const rows = getDb()
+      .prepare(`SELECT ${SEARCH_PAGE_COLUMNS.join(", ")} FROM response_search_pages WHERE run_id = ? ORDER BY response_id, seq`)
+      .all(runId) as SearchPageRow[];
+    return groupSearchPages(rows);
+  },
+
+  async listCitedPassages(runId) {
+    const rows = getDb()
+      .prepare(`SELECT ${CITED_PASSAGE_COLUMNS.join(", ")} FROM response_cited_passages WHERE run_id = ? ORDER BY response_id, seq`)
+      .all(runId) as CitedPassageRow[];
+    return groupCitedPassages(rows);
   },
 
   async getDictionary(projectId) {
@@ -1729,6 +1816,7 @@ export const sqliteStore: Store = {
         db.prepare("INSERT OR REPLACE INTO response_search_queries (response_id, run_id, queries) VALUES (?, ?, ?)")
           .run(responseId, input.runId, JSON.stringify(input.searchQueries));
       }
+      writeSearchCapture(db, responseId, input.runId, input.searchPages, input.citedPassages, { pages: true, passages: true });
     });
     insertAll();
   },
@@ -1761,6 +1849,18 @@ export const sqliteStore: Store = {
       if (input.searchQueries && input.searchQueries.length > 0) {
         const run = db.prepare("SELECT run_id FROM responses WHERE id = ?").get(responseId) as { run_id: string } | undefined;
         if (run) db.prepare("INSERT INTO response_search_queries (response_id, run_id, queries) VALUES (?, ?, ?)").run(responseId, run.run_id, JSON.stringify(input.searchQueries));
+      }
+    }
+    if (input.searchPages !== undefined || input.citedPassages !== undefined) {
+      const db = getDb();
+      const run = db.prepare("SELECT run_id FROM responses WHERE id = ?").get(responseId) as { run_id: string } | undefined;
+      if (run) {
+        db.transaction(() =>
+          writeSearchCapture(db, responseId, run.run_id, input.searchPages, input.citedPassages, {
+            pages: input.searchPages !== undefined,
+            passages: input.citedPassages !== undefined,
+          })
+        )();
       }
     }
   },
@@ -1987,6 +2087,8 @@ export const sqliteStore: Store = {
       ).run(runId);
       db.prepare("DELETE FROM answer_codes WHERE run_id = ?").run(runId);
       db.prepare("DELETE FROM response_search_queries WHERE run_id = ?").run(runId);
+      db.prepare("DELETE FROM response_search_pages WHERE run_id = ?").run(runId);
+      db.prepare("DELETE FROM response_cited_passages WHERE run_id = ?").run(runId);
       db.prepare("DELETE FROM responses WHERE run_id = ?").run(runId);
       db.prepare("DELETE FROM runs WHERE id = ?").run(runId);
     });
@@ -2061,6 +2163,12 @@ export const sqliteStore: Store = {
       db.prepare("DELETE FROM answer_codes WHERE project_id = ?").run(projectId);
       db.prepare(
         "DELETE FROM response_search_queries WHERE run_id IN (SELECT id FROM runs WHERE project_id = ?)"
+      ).run(projectId);
+      db.prepare(
+        "DELETE FROM response_search_pages WHERE run_id IN (SELECT id FROM runs WHERE project_id = ?)"
+      ).run(projectId);
+      db.prepare(
+        "DELETE FROM response_cited_passages WHERE run_id IN (SELECT id FROM runs WHERE project_id = ?)"
       ).run(projectId);
       db.prepare(
         "DELETE FROM responses WHERE run_id IN (SELECT id FROM runs WHERE project_id = ?)"

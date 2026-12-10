@@ -10,7 +10,13 @@
  *   N > 0            = cap N.
  * Anthropic carries the cap as the web_search tool's max_uses; OpenAI's Responses API as max_tool_calls (web_search
  * is the only tool, so the two bound the same thing). Perplexity has no search-count control.
+ *
+ * Search pages (2026-12-10, capture only): every page each search returned, cited or not, and Claude's cited
+ * passages. Parsed here from the vendor reply; stored in response_search_pages / response_cited_passages; nothing
+ * reads them yet. OpenAI returns its pages only when the request asks for them (include
+ * web_search_call.action.sources, below).
  */
+import type { CitedPassage, SearchPage } from "../types";
 
 /** Web searches one search-mode answer may run by default, on every vendor that lets us bound it (Anthropic
  * max_uses, OpenAI max_tool_calls; Perplexity is always-grounded and unbounded by design). Uncapped, gpt-5-search ran
@@ -37,18 +43,25 @@ export function anthropicWebSearchTool(cap: number | null | undefined): {
     : { type: "web_search_20250305", name: "web_search", max_uses: c };
 }
 
-/** The OpenAI Responses API body for one search answer. At the default cap this is byte-identical to the body the
- * batch path always wrote: { model, input, tools: [{ type: "web_search" }], max_tool_calls: 3 }. */
+/** What every OpenAI search request includes: the pages each search returned (action.sources). Without it the reply
+ * carries the queries but no pages (measured 2026-12-10). It changes what comes back, not what is billed. */
+export const OPENAI_SEARCH_INCLUDE = ["web_search_call.action.sources"] as const;
+
+/** The OpenAI Responses API body for one search answer, live and batch alike. Since 2026-12-10 it always asks for the
+ * search pages (include), so it is no longer byte-identical to the body sent before that date; at the default cap it
+ * is { model, input, tools: [{ type: "web_search" }], max_tool_calls: 3, include: ["web_search_call.action.sources"] }. */
 export function openaiSearchBody(model: string, input: string, cap: number | null | undefined): {
   model: string;
   input: string;
   tools: { type: "web_search" }[];
   max_tool_calls?: number;
+  include: string[];
 } {
   const c = effectiveSearchCap(cap);
+  const include = [...OPENAI_SEARCH_INCLUDE];
   return c === null
-    ? { model, input, tools: [{ type: "web_search" }] }
-    : { model, input, tools: [{ type: "web_search" }], max_tool_calls: c };
+    ? { model, input, tools: [{ type: "web_search" }], include }
+    : { model, input, tools: [{ type: "web_search" }], max_tool_calls: c, include };
 }
 
 const clean = (q: unknown): string | null => (typeof q === "string" && q.trim() ? q.trim() : null);
@@ -93,6 +106,151 @@ export function searchQueriesFromAnthropic(content: unknown): string[] | null {
     const input = block.input;
     const q = input && typeof input === "object" ? clean((input as { query?: unknown }).query) : null;
     if (q) out.push(q);
+  }
+  return out.length > 0 ? out : null;
+}
+
+const str = (v: unknown): string | null => (typeof v === "string" && v.trim() ? v : null);
+const cut = (v: string | null, n: number): string | null => (v === null ? null : v.length > n ? v.slice(0, n) : v);
+
+/**
+ * The pages an OpenAI Responses answer's searches returned (action.sources of each "search" action, present only when
+ * the request carried OPENAI_SEARCH_INCLUDE) and opened (open_page / find_in_page action urls, kind "opened", filed
+ * under the latest search before them, 0 if none). search = index of the search action among the answer's search
+ * actions; pos runs within a search over its returned pages, then the pages opened after it. null = no page found
+ * (instinct answers, and every reply to a request without include).
+ */
+export function searchPagesFromResponses(output: unknown): SearchPage[] | null {
+  if (!Array.isArray(output)) return null;
+  const out: SearchPage[] = [];
+  const nextPos = new Map<number, number>();
+  const take = (search: number) => {
+    const p = nextPos.get(search) ?? 0;
+    nextPos.set(search, p + 1);
+    return p;
+  };
+  let searches = 0;
+  for (const item of output) {
+    if (!item || typeof item !== "object" || (item as { type?: unknown }).type !== "web_search_call") continue;
+    const action = (item as { action?: unknown }).action;
+    if (!action || typeof action !== "object") continue;
+    const a = action as { type?: unknown; sources?: unknown; url?: unknown };
+    if (a.type === "search") {
+      const search = searches++;
+      if (!Array.isArray(a.sources)) continue;
+      for (const s of a.sources) {
+        const url = s && typeof s === "object" ? str((s as { url?: unknown }).url) : null;
+        if (!url) continue;
+        out.push({ search, pos: take(search), kind: "returned", url, title: null, date: null, snippet: null });
+      }
+    } else {
+      const url = str(a.url);
+      if (!url) continue;
+      const search = Math.max(0, searches - 1);
+      out.push({ search, pos: take(search), kind: "opened", url, title: null, date: null, snippet: null });
+    }
+  }
+  return out.length > 0 ? out : null;
+}
+
+/**
+ * The pages an Anthropic answer's web searches returned: each web_search_tool_result block's result list, filed under
+ * the web_search server_tool_use block it answers (by tool_use_id; Claude may issue two searches before either result
+ * block arrives), else under the order the result blocks arrive in. An error result (an object, not a list) adds
+ * nothing. encrypted_content is never kept. null = no page found.
+ */
+export function searchPagesFromAnthropic(content: unknown): SearchPage[] | null {
+  if (!Array.isArray(content)) return null;
+  const searchOf = new Map<string, number>();
+  let searches = 0;
+  for (const b of content) {
+    if (!b || typeof b !== "object") continue;
+    const block = b as { type?: unknown; name?: unknown; id?: unknown };
+    if (block.type !== "server_tool_use" || block.name !== "web_search") continue;
+    const id = str(block.id);
+    if (id) searchOf.set(id, searches);
+    searches++;
+  }
+  const out: SearchPage[] = [];
+  let results = 0;
+  for (const b of content) {
+    if (!b || typeof b !== "object") continue;
+    const block = b as { type?: unknown; tool_use_id?: unknown; content?: unknown };
+    if (block.type !== "web_search_tool_result") continue;
+    const id = str(block.tool_use_id);
+    const search = id && searchOf.has(id) ? searchOf.get(id)! : results;
+    results++;
+    if (!Array.isArray(block.content)) continue;
+    let pos = 0;
+    for (const r of block.content) {
+      if (!r || typeof r !== "object") continue;
+      const x = r as { type?: unknown; url?: unknown; title?: unknown; page_age?: unknown };
+      if (x.type !== undefined && x.type !== "web_search_result") continue;
+      const url = str(x.url);
+      if (!url) continue;
+      out.push({ search, pos: pos++, kind: "returned", url, title: str(x.title), date: str(x.page_age), snippet: null });
+    }
+  }
+  return out.length > 0 ? out : null;
+}
+
+/**
+ * The pages a Perplexity answer was grounded on: its top-level search_results (one list per answer, so search is 0),
+ * with title, date and the snippet cut to 500 characters. The citations field (urls only) is stored as before on the
+ * answer. null = no search_results.
+ */
+export function searchPagesFromPerplexity(json: unknown): SearchPage[] | null {
+  if (!json || typeof json !== "object") return null;
+  const list = (json as { search_results?: unknown }).search_results;
+  if (!Array.isArray(list)) return null;
+  const out: SearchPage[] = [];
+  for (const r of list) {
+    if (!r || typeof r !== "object") continue;
+    const x = r as { url?: unknown; title?: unknown; date?: unknown; snippet?: unknown };
+    const url = str(x.url);
+    if (!url) continue;
+    out.push({
+      search: 0,
+      pos: out.length,
+      kind: "returned",
+      url,
+      title: str(x.title),
+      date: str(x.date),
+      snippet: cut(str(x.snippet), 500),
+    });
+  }
+  return out.length > 0 ? out : null;
+}
+
+/**
+ * The passage each Claude citation quoted (cited_text, cut to 1000 characters), with the character range of the text
+ * block it is attached to in the answer text AS STORED: the live and batch paths store the text blocks joined with
+ * "\n", so block i starts after the earlier blocks plus one newline each. encrypted_index is never kept. null = no
+ * citation with a url and a passage.
+ */
+export function citedPassagesFromAnthropic(content: unknown): CitedPassage[] | null {
+  if (!Array.isArray(content)) return null;
+  const out: CitedPassage[] = [];
+  let offset = 0;
+  let first = true;
+  for (const b of content) {
+    if (!b || typeof b !== "object") continue;
+    const block = b as { type?: unknown; text?: unknown; citations?: unknown };
+    if (block.type !== "text") continue;
+    if (!first) offset += 1;
+    first = false;
+    const text = typeof block.text === "string" ? block.text : "";
+    const start = offset;
+    const end = offset + text.length;
+    offset = end;
+    if (!Array.isArray(block.citations)) continue;
+    for (const c of block.citations) {
+      if (!c || typeof c !== "object") continue;
+      const x = c as { url?: unknown; title?: unknown; cited_text?: unknown };
+      const url = str(x.url);
+      if (!url || typeof x.cited_text !== "string") continue;
+      out.push({ url, title: str(x.title), passage: x.cited_text.slice(0, 1000), start, end });
+    }
   }
   return out.length > 0 ? out : null;
 }

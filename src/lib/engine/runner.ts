@@ -220,7 +220,7 @@ export async function driveRunChunk(
       const task = queue[cursorBox.i++];
       if (parked.has(task.model)) continue;
       try {
-        const { text, finishReason, citations, searchCount, searchQueries, usage } = await withCostContext(
+        const { text, finishReason, citations, searchCount, searchQueries, searchPages, citedPassages, usage } = await withCostContext(
           { purpose: "run:answer" },
           () => completeWithEngine(task.model, task.promptText, { searchCap })
         );
@@ -237,6 +237,8 @@ export async function driveRunChunk(
           coderModel: null,
           searchCount,
           searchQueries,
+          searchPages,
+          citedPassages,
           inputTokens: usage.input,
           outputTokens: usage.output,
           text,
@@ -494,6 +496,8 @@ export async function codeCollectedChunk(
             inputTokens: fresh.usage.input,
             outputTokens: fresh.usage.output,
             searchQueries: fresh.searchQueries,
+            searchPages: fresh.searchPages,
+            citedPassages: fresh.citedPassages,
           });
           bodies.set(r.id, fresh.text);
           r.finish_reason = fresh.finishReason;

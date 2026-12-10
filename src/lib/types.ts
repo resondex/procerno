@@ -18,6 +18,40 @@ export type RunStatus = "pending" | "running" | "collected" | "complete" | "fail
 
 export type Framing = "recommended" | "mentioned" | "negative";
 
+/**
+ * One page a search assistant's search returned or opened (2026-12-10, capture only - nothing reads it yet).
+ * Stored in table response_search_pages, never on the responses row. Parsed by lib/engine/search_requests.ts.
+ *   search  0-based index of the search that returned it (OpenAI: the web_search_call search action; Anthropic: the
+ *           web_search server_tool_use block; Perplexity: always 0, it reports one result list per answer).
+ *   pos     order within that search; an OpenAI page the model opened continues the same sequence after the pages
+ *           its search returned.
+ *   kind    "returned" = in a search's result list; "opened" = an OpenAI open_page / find_in_page action's url.
+ *   date    Anthropic page_age as given ("97 days ago"); Perplexity date; else null.
+ *   snippet Perplexity only, cut to 500 characters.
+ */
+export type SearchPage = {
+  search: number;
+  pos: number;
+  kind: "returned" | "opened";
+  url: string;
+  title: string | null;
+  date: string | null;
+  snippet: string | null;
+};
+
+/**
+ * One Claude citation's quoted passage (2026-12-10, capture only). start / end are the character offsets, in the
+ * answer text exactly as stored (text blocks joined with "\n"), of the text block the citation is attached to.
+ * Stored in table response_cited_passages.
+ */
+export type CitedPassage = {
+  url: string;
+  title: string | null;
+  passage: string;
+  start: number;
+  end: number;
+};
+
 export type RunSchedule = "none" | "weekly" | "monthly";
 
 export type Plan = "free" | "starter" | "growth" | "pro" | "enterprise";
@@ -836,6 +870,13 @@ export interface Store {
    * absent. Kept off the responses row so the run revision's row hash of
    * responses is unchanged for every existing answer. */
   listSearchQueries(runId: string): Promise<{ responseId: string; queries: string[] }[]>;
+  /** The pages each search answer of a run got back from its searches, cited or not, in (search, pos) order (table
+   * response_search_pages, 2026-12-10, capture only). Answers with none stored are absent. Off the responses row
+   * for the same reason as listSearchQueries. */
+  listSearchPages(runId: string): Promise<{ responseId: string; pages: SearchPage[] }[]>;
+  /** Claude's cited passages per answer of a run, in citation order (table response_cited_passages, 2026-12-10,
+   * capture only). Answers with none stored are absent. */
+  listCitedPassages(runId: string): Promise<{ responseId: string; passages: CitedPassage[] }[]>;
   getDictionary(projectId: string): Promise<DictionaryEntry[]>;
   upsertDictionaryEntry(input: {
     id: string | null;
@@ -1155,6 +1196,10 @@ export interface Store {
     /** What the assistant searched for, in order (response_search_queries);
      * null / empty = nothing stored. */
     searchQueries?: string[] | null;
+    /** Pages the answer's searches returned or opened (response_search_pages); null / empty = nothing stored. */
+    searchPages?: SearchPage[] | null;
+    /** Claude's cited passages (response_cited_passages); null / empty = nothing stored. */
+    citedPassages?: CitedPassage[] | null;
     text: string;
     mentions: { brand: string; framing: Framing }[];
     coding: Omit<ExtractionResult, "mentions"> | null;
@@ -1181,6 +1226,9 @@ export interface Store {
       outputTokens: number | null;
       /** Replaces the stored search queries when given (empty = none). */
       searchQueries?: string[] | null;
+      /** Replace the stored search pages / cited passages when given (null or empty = none). */
+      searchPages?: SearchPage[] | null;
+      citedPassages?: CitedPassage[] | null;
     }
   ): Promise<void>;
   /** Append one row to the token-spend ledger (see lib/cost_log.ts). */

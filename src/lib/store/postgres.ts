@@ -18,8 +18,20 @@ import type {
   Sample,
   SetupDraft,
   Store,
+  SearchPage,
+  CitedPassage,
 } from "../types";
 import { codingColumns } from "../coding_columns";
+import {
+  CITED_PASSAGE_COLUMNS,
+  SEARCH_PAGE_COLUMNS,
+  citedPassageRows,
+  groupCitedPassages,
+  groupSearchPages,
+  searchPageRows,
+  type CitedPassageRow,
+  type SearchPageRow,
+} from "../search_capture";
 import { ANSWER_CODE_COLUMNS, ANSWER_CODE_DDL, answerCodesFromRow, answerCodesToRow } from "../answer_codes";
 import { matchKey } from "../brand_key";
 
@@ -417,6 +429,34 @@ function ensureSchema(): Promise<void> {
         queries TEXT NOT NULL
       )`;
       await sql`CREATE INDEX IF NOT EXISTS idx_response_search_queries_run ON response_search_queries(run_id)`;
+      // The pages each search returned or opened, and Claude's cited passages (2026-12-10, capture only): own
+      // tables for the same reason as response_search_queries - no responses row changes, the revision stays put.
+      await sql`CREATE TABLE IF NOT EXISTS response_search_pages (
+        response_id TEXT NOT NULL,
+        run_id TEXT NOT NULL,
+        seq INTEGER NOT NULL,
+        search INTEGER NOT NULL,
+        pos INTEGER NOT NULL,
+        kind TEXT NOT NULL,
+        url TEXT NOT NULL,
+        title TEXT,
+        date TEXT,
+        snippet TEXT,
+        PRIMARY KEY (response_id, seq)
+      )`;
+      await sql`CREATE INDEX IF NOT EXISTS idx_response_search_pages_run ON response_search_pages(run_id)`;
+      await sql`CREATE TABLE IF NOT EXISTS response_cited_passages (
+        response_id TEXT NOT NULL,
+        run_id TEXT NOT NULL,
+        seq INTEGER NOT NULL,
+        url TEXT NOT NULL,
+        title TEXT,
+        passage TEXT NOT NULL,
+        start_pos INTEGER NOT NULL,
+        end_pos INTEGER NOT NULL,
+        PRIMARY KEY (response_id, seq)
+      )`;
+      await sql`CREATE INDEX IF NOT EXISTS idx_response_cited_passages_run ON response_cited_passages(run_id)`;
       await sql`DROP INDEX IF EXISTS idx_responses_task`;
       await sql`CREATE UNIQUE INDEX IF NOT EXISTS idx_responses_task_engine
         ON responses(run_id, prompt_id, repeat_idx, model)`;
@@ -646,6 +686,28 @@ function rowToRun(r: Record<string, unknown>): Run {
   };
 }
 
+/** Replace one answer's stored search pages and/or cited passages inside the caller's transaction (null / empty =
+ * none). One multi-row INSERT per table - an answer can carry 100+ pages. */
+async function writeSearchCapture(
+  tx: TransactionSql<Record<string, never>>,
+  responseId: string,
+  runId: string,
+  pages: SearchPage[] | null | undefined,
+  passages: CitedPassage[] | null | undefined,
+  which: { pages: boolean; passages: boolean }
+): Promise<void> {
+  if (which.pages) {
+    await tx`DELETE FROM response_search_pages WHERE response_id = ${responseId}`;
+    const rows = searchPageRows(responseId, runId, pages);
+    if (rows.length > 0) await tx`INSERT INTO response_search_pages ${tx(rows, ...SEARCH_PAGE_COLUMNS)}`;
+  }
+  if (which.passages) {
+    await tx`DELETE FROM response_cited_passages WHERE response_id = ${responseId}`;
+    const rows = citedPassageRows(responseId, runId, passages);
+    if (rows.length > 0) await tx`INSERT INTO response_cited_passages ${tx(rows, ...CITED_PASSAGE_COLUMNS)}`;
+  }
+}
+
 async function insertMentions(
   tx: TransactionSql<Record<string, never>>,
   responseId: string,
@@ -729,6 +791,20 @@ export const pgStore: Store = {
       }
     }
     return out;
+  },
+
+  async listSearchPages(runId) {
+    const sql = await db();
+    const rows = await sql`SELECT response_id, run_id, seq, search, pos, kind, url, title, date, snippet
+      FROM response_search_pages WHERE run_id = ${runId} ORDER BY response_id, seq`;
+    return groupSearchPages(rows as unknown as SearchPageRow[]);
+  },
+
+  async listCitedPassages(runId) {
+    const sql = await db();
+    const rows = await sql`SELECT response_id, run_id, seq, url, title, passage, start_pos, end_pos
+      FROM response_cited_passages WHERE run_id = ${runId} ORDER BY response_id, seq`;
+    return groupCitedPassages(rows as unknown as CitedPassageRow[]);
   },
 
   async getDictionary(projectId) {
@@ -1517,6 +1593,9 @@ export const pgStore: Store = {
           VALUES (${responseId}, ${input.runId}, ${JSON.stringify(input.searchQueries)})
           ON CONFLICT (response_id) DO UPDATE SET queries = EXCLUDED.queries`;
       }
+      if ((input.searchPages && input.searchPages.length > 0) || (input.citedPassages && input.citedPassages.length > 0)) {
+        await writeSearchCapture(tx, responseId, input.runId, input.searchPages, input.citedPassages, { pages: true, passages: true });
+      }
     });
   },
 
@@ -1544,6 +1623,18 @@ export const pgStore: Store = {
             SELECT id, run_id, ${JSON.stringify(input.searchQueries)} FROM responses WHERE id = ${responseId}`;
         }
       });
+    }
+    if (input.searchPages !== undefined || input.citedPassages !== undefined) {
+      const rows = await sql`SELECT run_id FROM responses WHERE id = ${responseId}`;
+      const runId = rows[0]?.run_id as string | undefined;
+      if (runId) {
+        await sql.begin(async (tx) => {
+          await writeSearchCapture(tx, responseId, runId, input.searchPages, input.citedPassages, {
+            pages: input.searchPages !== undefined,
+            passages: input.citedPassages !== undefined,
+          });
+        });
+      }
     }
   },
 
@@ -1740,6 +1831,8 @@ export const pgStore: Store = {
       await tx`DELETE FROM mentions WHERE response_id IN (SELECT id FROM responses WHERE run_id = ${runId})`;
       await tx`DELETE FROM answer_codes WHERE run_id = ${runId}`;
       await tx`DELETE FROM response_search_queries WHERE run_id = ${runId}`;
+      await tx`DELETE FROM response_search_pages WHERE run_id = ${runId}`;
+      await tx`DELETE FROM response_cited_passages WHERE run_id = ${runId}`;
       await tx`DELETE FROM responses WHERE run_id = ${runId}`;
       await tx`DELETE FROM runs WHERE id = ${runId}`;
     });
@@ -1823,6 +1916,8 @@ export const pgStore: Store = {
         WHERE ru.project_id = ${projectId})`;
       await tx`DELETE FROM answer_codes WHERE project_id = ${projectId}`;
       await tx`DELETE FROM response_search_queries WHERE run_id IN (SELECT id FROM runs WHERE project_id = ${projectId})`;
+      await tx`DELETE FROM response_search_pages WHERE run_id IN (SELECT id FROM runs WHERE project_id = ${projectId})`;
+      await tx`DELETE FROM response_cited_passages WHERE run_id IN (SELECT id FROM runs WHERE project_id = ${projectId})`;
       await tx`DELETE FROM responses WHERE run_id IN (SELECT id FROM runs WHERE project_id = ${projectId})`;
       await tx`DELETE FROM runs WHERE project_id = ${projectId}`;
       await tx`DELETE FROM prompts WHERE project_id = ${projectId}`;

@@ -7,8 +7,9 @@
  *     sample, no search cap, no own repeats, no own pieces); the test copy's trackers read the same way;
  *  2. storage: samples and their categories, the search cap on project and run, per-prompt repeats, own pieces,
  *     search queries stored with an answer and replaced with it;
- *  3. search cap request shapes on both vendors, live and batch: the default is byte-identical to the old literal,
- *     0 leaves the cap out, N sends N;
+ *  3. search cap request shapes on both vendors, live and batch: Anthropic's default is byte-identical to the old
+ *     literal; OpenAI's default is the old literal plus include web_search_call.action.sources (2026-12-10, so the
+ *     reply carries the pages each search returned); 0 leaves the cap out, N sends N;
  *  4. search queries read from a recorded OpenAI Responses search output, and from Anthropic's documented block
  *     shape (UNVERIFIED on a real answer);
  *  5. per-prompt repeats in the batch task list and every planned-answer count;
@@ -160,14 +161,14 @@ same("anthropic tool, default = the old literal", JSON.stringify(sr.anthropicWeb
 same("anthropic tool, undefined = default", sr.anthropicWebSearchTool(undefined), { type: "web_search_20250305", name: "web_search", max_uses: 3 });
 same("anthropic tool, 0 = no cap", sr.anthropicWebSearchTool(0), { type: "web_search_20250305", name: "web_search" });
 same("anthropic tool, 7", sr.anthropicWebSearchTool(7), { type: "web_search_20250305", name: "web_search", max_uses: 7 });
-same("openai body, default = the old literal", JSON.stringify(sr.openaiSearchBody("m", "q", null)), JSON.stringify({ model: "m", input: "q", tools: [{ type: "web_search" }], max_tool_calls: 3 }));
-same("openai body, 0 = no cap", sr.openaiSearchBody("m", "q", 0), { model: "m", input: "q", tools: [{ type: "web_search" }] });
+same("openai body, default = the old literal plus include", JSON.stringify(sr.openaiSearchBody("m", "q", null)), JSON.stringify({ model: "m", input: "q", tools: [{ type: "web_search" }], max_tool_calls: 3, include: ["web_search_call.action.sources"] }));
+same("openai body, 0 = no cap", sr.openaiSearchBody("m", "q", 0), { model: "m", input: "q", tools: [{ type: "web_search" }], include: ["web_search_call.action.sources"] });
 same("openai body, 7", sr.openaiSearchBody("m", "q", 7).max_tool_calls, 7);
 const oldAnthropicBatch = (model: string, text: string) => ({ model, max_tokens: 8192, messages: [{ role: "user", content: text }], tools: [{ type: "web_search_20250305", name: "web_search", max_uses: 3 }] });
 same("anthropic batch params, default = old", JSON.stringify(batch.anthropicBatchParams({ id: "e", mode: "search" }, "q", null)), JSON.stringify(oldAnthropicBatch("e", "q")));
 same("anthropic batch params, instinct has no tools", batch.anthropicBatchParams({ id: "e", apiModel: "api", mode: "instinct" }, "q", 0), { model: "api", max_tokens: 8192, messages: [{ role: "user", content: "q" }] });
 same("anthropic batch params, 0", batch.anthropicBatchParams({ id: "e", mode: "search" }, "q", 0).tools, [{ type: "web_search_20250305", name: "web_search" }]);
-same("openai batch body, responses default = old", JSON.stringify(batch.openaiBatchBody("m", "/v1/responses", "q", null)), JSON.stringify({ model: "m", input: "q", tools: [{ type: "web_search" }], max_tool_calls: 3 }));
+same("openai batch body, responses default = old plus include", JSON.stringify(batch.openaiBatchBody("m", "/v1/responses", "q", null)), JSON.stringify({ model: "m", input: "q", tools: [{ type: "web_search" }], max_tool_calls: 3, include: ["web_search_call.action.sources"] }));
 same("openai batch body, chat unchanged", batch.openaiBatchBody("m", "/v1/chat/completions", "q", 5), { model: "m", messages: [{ role: "user", content: "q" }] });
 same("openai batch body, responses 5", (batch.openaiBatchBody("m", "/v1/responses", "q", 5) as any).max_tool_calls, 5);
 same("effective cap", [sr.effectiveSearchCap(null), sr.effectiveSearchCap(0), sr.effectiveSearchCap(-1), sr.effectiveSearchCap(4.7)], [3, null, null, 4]);

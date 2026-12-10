@@ -1,10 +1,18 @@
 import OpenAI, { toFile } from "openai";
 import { store } from "../store";
 import { logCost, tagCosts } from "../cost_log";
-import type { RunBatch } from "../types";
+import type { CitedPassage, RunBatch, SearchPage } from "../types";
 import { anthropicClient, getEngine, openaiClient } from "./providers";
 import { loadRunPrompts, promptRepeats } from "./surfaces";
-import { anthropicWebSearchTool, openaiSearchBody, searchQueriesFromAnthropic, searchQueriesFromResponses } from "./search_requests";
+import {
+  anthropicWebSearchTool,
+  citedPassagesFromAnthropic,
+  openaiSearchBody,
+  searchPagesFromAnthropic,
+  searchPagesFromResponses,
+  searchQueriesFromAnthropic,
+  searchQueriesFromResponses,
+} from "./search_requests";
 import {
   type BilledUsage,
   fromAnthropicUsage,
@@ -288,6 +296,10 @@ interface Extracted {
   searchCount: number | null;
   /** What the assistant searched for, in order; null = none reported. */
   searchQueries: string[] | null;
+  /** Pages the searches returned or opened; null = none. */
+  searchPages: SearchPage[] | null;
+  /** Claude's cited passages; null = none. */
+  citedPassages: CitedPassage[] | null;
   /** Billed usage from the vendor's batch-result body (lib/engine/usage). */
   usage: BilledUsage;
 }
@@ -305,6 +317,8 @@ function extractOpenAiChat(body: Record<string, unknown>): Extracted {
     citations: null,
     searchCount: null,
     searchQueries: null,
+    searchPages: null,
+    citedPassages: null,
     // Same normalizer as live: Gemini's thinking tokens sit outside
     // completion_tokens and only show in total_tokens.
     usage: fromChatUsage(body.usage),
@@ -345,6 +359,8 @@ export function extractOpenAiResponses(body: Record<string, unknown>): Extracted
     // max_tool_calls 3 the output can hold 4 "search" actions billed as 3.
     searchCount: usage.searches,
     searchQueries: searchQueriesFromResponses(body.output),
+    searchPages: searchPagesFromResponses(body.output),
+    citedPassages: null,
     usage,
   };
 }
@@ -370,6 +386,8 @@ export function extractAnthropic(message: Record<string, unknown>, searchMode: b
     citations: urls.size > 0 ? [...urls] : null,
     searchCount: searchMode ? usage.searches : null,
     searchQueries: searchMode ? searchQueriesFromAnthropic(message.content) : null,
+    searchPages: searchMode ? searchPagesFromAnthropic(message.content) : null,
+    citedPassages: searchMode ? citedPassagesFromAnthropic(message.content) : null,
     usage,
   };
 }
@@ -430,6 +448,8 @@ async function ingest(
           coderModel: null,
           searchCount: ex.searchCount,
           searchQueries: ex.searchQueries,
+          searchPages: ex.searchPages,
+          citedPassages: ex.citedPassages,
           inputTokens: totalInput(ex.usage),
           outputTokens: ex.usage.outputTokens,
           text: ex.text,
