@@ -5,18 +5,23 @@
  * with every model key blank and a fake model function injected:
  *
  *  1. keyless: prewarmSiteTypes without a judge is a no-op (no row written);
- *  2. a fake judge: every call carries at most SITE_CHUNK sites; a site the reply leaves out (twice) or types off the
- *     list stays untyped - never "other", nothing saved;
+ *  2. a fake judge: every call carries at most SITE_CHUNK sites; three passes, each a chunk per SITE_CHUNK sites plus
+ *     one retry of left-out sites; a site the reply leaves out (twice) or types off the list stays untyped - never
+ *     "other", nothing saved; the saved row carries the votes;
  *  3. a type is GLOBAL: a second tracker sends none of the sites the first one typed (they are cache hits), and a
  *     rerun on a typed tracker makes no call and keeps the snapshot;
  *  4. what a person entered beats the check; clearing it falls back to the check; the stamp (and so the workbench
  *     key) moves with each change; two views that do not read site types keep their exact keys;
  *  5. the Data page's Site type tables: every cell recomputes from its fact id on a fresh fact book (untyped sites,
  *     "type:none", included); the three ready-made tables show with types and hide without;
- *  6. views that do not load site types are unchanged: no source carries a `type`, the payload no `sourceType`.
+ *  6. views that do not load site types are unchanged: no source carries a `type`, the payload no `sourceType`;
+ *  7. the vote (ty2): passes 2 and 3 send a different mix than pass 1 (the sha256 "<pass>:<site>" order); two agreeing
+ *     passes win; a three-way split leaves the site untyped with nothing saved; a failed pass still types a site the
+ *     other two agree on; a row without `votes` under the ty2 key still reads; the prompt equals the tested text.
  *
  *   npx tsx scripts/site_type_test.mts       (in scripts/check_all.sh as "sitetypes")
  */
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -72,7 +77,7 @@ const snapKey = ty.siteTypeSnapshotKey(project.id, run.id);
 const planA = await ty.planSiteTypeCheck(run, project);
 ok("plan has sites", !!planA && planA.sites.length > 2 * owner.SITE_CHUNK, String(planA?.sites.length));
 const k0 = await ty.prewarmSiteTypes(run, project, { deadlineMs: Date.now() + 60_000 });
-ok("keyless prewarm is a no-op", JSON.stringify(k0) === JSON.stringify({ sites: 0, cached: 0, judged: 0, failed: 0 }), JSON.stringify(k0));
+ok("keyless prewarm is a no-op", JSON.stringify(k0) === JSON.stringify({ sites: 0, cached: 0, judged: 0, failed: 0, calls: 0 }), JSON.stringify(k0));
 ok("keyless prewarm writes no snapshot", (await store.cacheGet(snapKey, 1e15)) === null);
 ok("keyless prewarm writes no type", (await ty.readSiteTypeVerdicts(planA!.sites.map((s: any) => s.site))).size === 0);
 
@@ -98,14 +103,22 @@ const judge = async ({ sites }: any) => {
 const stamp0 = await ty.siteTypeStamp(project.id, run.id);
 const w1 = await ty.prewarmSiteTypes(run, project, { judge, deadlineMs: Date.now() + 60_000 });
 const chunks = Math.ceil(planA!.sites.length / owner.SITE_CHUNK);
-ok("first run: one call per chunk plus the retry", calls.length === chunks + 1, `${calls.length} calls for ${chunks} chunks`);
-ok("first run: the retry carries only the untyped sites", calls.some((c) => c.length === 2 && c.includes(omitted) && c.includes(offList)));
-ok("first run: counts", w1.sites === planA!.sites.length && w1.cached === 0 && w1.failed === 2 && w1.judged === planA!.sites.length - 2, JSON.stringify(w1));
+// Per pass: one call per chunk, plus one retry per chunk holding the left-out or off-list site (1 or 2 per pass).
+const retryCalls = calls.filter((c) => c.every((s) => s === omitted || s === offList));
+ok("first run: three passes, one call per chunk each, plus the retries", calls.length === 3 * chunks + retryCalls.length && retryCalls.length >= 3 && retryCalls.length <= 6, `${calls.length} calls for ${chunks} chunks, ${retryCalls.length} retries`);
+ok("first run: the retries carry only the untyped sites", retryCalls.every((c) => c.length >= 1 && c.length <= 2));
+ok("first run: counts", w1.sites === planA!.sites.length && w1.cached === 0 && w1.failed === 2 && w1.judged === planA!.sites.length - 2 && w1.calls === calls.length, JSON.stringify(w1));
 const v1 = await ty.readSiteTypeVerdicts(planA!.sites.map((s: any) => s.site));
 ok("left out twice: untyped, nothing saved", !v1.has(omitted));
 ok("typed off the list: untyped, nothing saved", !v1.has(offList));
 ok("no site typed other by default", [...v1.values()].every((t, i) => t === hashType([...v1.keys()][i])));
 ok("the saved key is global (no project id)", !ty.siteTypeKey("example.com").includes(project.id));
+ok("the saved key is ty2", ty.SITE_TYPE_VERSION === "ty2" && ty.siteTypeKey("example.com").startsWith("site_type:ty2:"));
+{
+  const typedSite = [...v1.keys()][0];
+  const raw = JSON.parse((await store.cacheGet(ty.siteTypeKey(typedSite), 1e15)) ?? "{}");
+  ok("the saved row carries the three votes", raw.type === v1.get(typedSite) && JSON.stringify(raw.votes) === JSON.stringify([raw.type, raw.type, raw.type]), JSON.stringify(raw));
+}
 const snapA = await ty.readSiteTypeSnapshot(project.id, run.id);
 ok("snapshot written", !!snapA.raw && Object.keys(snapA.types).length === planA!.sites.length - 2);
 ok("snapshot leaves the untyped out", !(omitted in snapA.types) && !(offList in snapA.types));
@@ -244,6 +257,90 @@ const plain: any = await loadViewData(run, project, { setupDecision: true, judge
 const plainFacts = buildAnswerFacts({ ...plain }, {});
 ok("no source carries a type without the types loaded", plainFacts.facts.every((f: any) => (f.sources ?? []).every((s: any) => !("type" in s))));
 ok("the payload carries no sourceType without the types loaded", !("sourceType" in computeWorkbench(plain, {})));
+
+// 7. The vote. Start the Jira tracker from no saved types, then a judge that answers by pass: it knows a call's pass by
+// its exact mix of sites, worked out here independently of the engine (pass 1 = most cited first; pass n = sorted by
+// the sha256 hex of "<n>:<site>").
+await store.setSiteTypes(project.id, null);
+for (const s of planA!.sites) await store.cacheDelete(ty.siteTypeKey(s.site));
+await store.cacheDelete(snapKey);
+const planV = await ty.planSiteTypeCheck(run, project);
+ok("vote: starts from no saved type", !!planV && planV.misses.length === planV.sites.length && planV.misses.length > owner.SITE_CHUNK, String(planV?.misses.length));
+const shaHex = (x: string) => createHash("sha256").update(x).digest("hex");
+const orderOf = (n: number) => (n === 1 ? [...planV!.misses] : [...planV!.misses].sort((a: any, b: any) => (shaHex(`${n}:${a.site}`) < shaHex(`${n}:${b.site}`) ? -1 : 1)));
+const memberKey = (sites: string[]) => [...sites].sort().join("|");
+const passOfMix = new Map<string, number>();
+const chunkSets: Record<number, string[]> = {};
+for (let n = 1; n <= 3; n++) {
+  const o = orderOf(n);
+  chunkSets[n] = [];
+  for (let i = 0; i < o.length; i += owner.SITE_CHUNK) {
+    const k = memberKey(o.slice(i, i + owner.SITE_CHUNK).map((s: any) => s.site));
+    passOfMix.set(k, n);
+    chunkSets[n].push(k);
+  }
+}
+ok("vote: passes 2 and 3 send a different mix than pass 1", [2, 3].every((n) => chunkSets[n].some((k) => !chunkSets[1].includes(k))));
+ok("vote: the engine's pass order is the tested order", [1, 2, 3].every((n) => JSON.stringify(ty.siteTypePassOrder(planV!.misses, n).map((s: any) => s.site)) === JSON.stringify(orderOf(n).map((s: any) => s.site))));
+const siteMaj = planV!.misses[0].site; // passes 1 and 2 say news, pass 3 specialist -> news
+const siteSplit = planV!.misses[1].site; // three different types -> untyped
+const siteFail = planV!.misses[planV!.misses.length - 1].site; // its pass-1 chunk fails; passes 2 and 3 agree
+const seenMixes: Record<number, string[]> = { 1: [], 2: [], 3: [] };
+let unknownMix = 0;
+const voteJudge = async ({ sites }: any) => {
+  const k = memberKey(sites.map((s: any) => s.site));
+  const pass = passOfMix.get(k);
+  if (!pass) {
+    unknownMix++;
+    return new Map();
+  }
+  seenMixes[pass].push(k);
+  if (pass === 1 && sites.some((s: any) => s.site === siteFail)) throw new Error("a failed call (test)");
+  const out = new Map<string, string>();
+  for (const s of sites) {
+    if (s.site === siteMaj) out.set(s.site, pass === 3 ? "specialist" : "news");
+    else if (s.site === siteSplit) out.set(s.site, ["company", "retail", "small"][pass - 1]);
+    else out.set(s.site, hashType(s.site));
+  }
+  return out;
+};
+const wv = await ty.prewarmSiteTypes(run, project, { judge: voteJudge, deadlineMs: Date.now() + 60_000 });
+ok("vote: every call is one of the three passes' mixes", unknownMix === 0, String(unknownMix));
+ok("vote: every pass sent every one of its chunks", [1, 2, 3].every((n) => memberKey(seenMixes[n]) === memberKey(chunkSets[n])));
+ok("vote: counts", wv.judged === planV!.misses.length - 1 && wv.failed === 1 && wv.calls === 3 * Math.ceil(planV!.misses.length / owner.SITE_CHUNK), JSON.stringify(wv));
+const vv = await ty.readSiteTypeVerdicts(planV!.misses.map((s: any) => s.site));
+ok("vote: two agreeing passes win", vv.get(siteMaj) === "news", String(vv.get(siteMaj)));
+const rowMaj = JSON.parse((await store.cacheGet(ty.siteTypeKey(siteMaj), 1e15)) ?? "{}");
+ok("vote: the saved row carries the votes in pass order", JSON.stringify(rowMaj) === JSON.stringify({ type: "news", votes: ["news", "news", "specialist"] }), JSON.stringify(rowMaj));
+ok("vote: a three-way split stays untyped", !vv.has(siteSplit));
+ok("vote: a three-way split saves nothing", (await store.cacheGet(ty.siteTypeKey(siteSplit), 1e15)) === null);
+ok("vote: a split site is left out of the snapshot", !(siteSplit in (await ty.readSiteTypeSnapshot(project.id, run.id)).types));
+ok("vote: a failed pass still types a site the other two agree on", vv.get(siteFail) === hashType(siteFail), String(vv.get(siteFail)));
+const rowFail = JSON.parse((await store.cacheGet(ty.siteTypeKey(siteFail), 1e15)) ?? "{}");
+ok("vote: the failed pass gives no vote", JSON.stringify(rowFail.votes) === JSON.stringify([hashType(siteFail), hashType(siteFail)]), JSON.stringify(rowFail));
+// A row without votes (the ty1 shape) under the ty2 key still reads.
+await store.cacheSet(ty.siteTypeKey(siteSplit), JSON.stringify({ type: "official" }), { projectId: project.id });
+ok("a row without votes still reads", (await ty.readSiteTypeVerdicts([siteSplit])).get(siteSplit) === "official");
+// The prompt is the tested text (arm D, ~/Documents/procerno_eval/site_types_fix_2026-12-10/prompt_D.txt), byte for byte.
+const TESTED_PROMPT_D =
+  "You decide what kind of website each site is. You are given websites that AI assistants cited, each with up to two of the addresses cited on it. For each site, first say in a few words what it covers or sells, then give it exactly one type.\n" +
+  "Types:\n" +
+  "- company: the site of a company or brand that sells its own product or service, including its store, help pages, blog and any other content it publishes there.\n" +
+  "- retail: a retailer, marketplace, reseller, deal, coupon or cashback site - it sells, or sends buyers to, products made by many other companies.\n" +
+  "- specialist: an editorial publication that covers one field or subject area, with articles, reviews and guides written by its own staff or contributors.\n" +
+  "- news: a general news outlet, newspaper, magazine or portal that covers many unrelated subjects.\n" +
+  "- comparison: a site whose main purpose is to compare, rank or rate products or providers, or to collect ratings and reviews from users.\n" +
+  "- community: a site whose content is posted by its users - a forum, social network, video platform or question-and-answer site.\n" +
+  "- official: a government body, regulator, professional or trade association, university, hospital or other non-commercial expert institution.\n" +
+  "- small: an independent blog or small site with no recognizable publication, company or institution behind it.\n" +
+  "- other: none of the above, or you cannot tell what the site is.\n" +
+  "Rules:\n" +
+  "- Judge what the site mainly is, not the one page cited. The addresses are only a hint.\n" +
+  "- A company that mainly sells other companies' products is retail, not company.\n" +
+  "- A company's own site stays company even when the page cited is an article or a comparison it published.\n" +
+  "- A publication devoted to one field is specialist, however broad the field. Having the word news in its name, or reporting news about its field, does not make a site news. news is only for general-interest outlets whose coverage spans many unrelated fields.\n" +
+  "- Return every site exactly once, written exactly as given.";
+ok("the prompt equals the tested text", ty.SITE_TYPE_SYSTEM === TESTED_PROMPT_D);
 
 await store.setSiteTypes(project.id, null);
 fs.rmSync(tmp, { recursive: true, force: true });

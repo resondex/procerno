@@ -14,13 +14,21 @@ import type { Project, Run } from "../types";
  *
  * A site's type is the SAME on every tracker, so the per-site verdict is GLOBAL, judged once and kept forever (the
  * saved-tracker rule):
- *   site_type:<SITE_TYPE_VERSION>:<model>:<sha256 of the site>  ->  {"type": "<type>"}
- * A site typed for one tracker is never judged again for another.
+ *   site_type:<SITE_TYPE_VERSION>:<model>:<sha256 of the site>  ->  {"type": "<type>", "votes": ["<t1>", "<t2>", "<t3>"]}
+ * (votes = the valid votes in pass order; readers need only `type`, and a row without `votes` still reads.) A site
+ * typed for one tracker is never judged again for another.
  *
- * Which sites are typed: every site cited by at least SITE_MIN_ANSWERS answers of the run the dashboard shows, most
- * cited first, SITE_CHUNK sites per call, each with up to two of its cited URLs as written. The prompt, the user
- * message, the schema and the request are byte-identical to what was tested on 2026-12-10
- * (~/Documents/procerno_eval/site_types_2026-12-10/): no tracker context, no site, brand or category examples.
+ * Which sites are typed: every site cited by at least SITE_MIN_ANSWERS answers of the run the dashboard shows, each
+ * with up to two of its cited URLs as written, SITE_CHUNK sites per call. Each never-typed site is typed in THREE
+ * passes (SITE_TYPE_PASSES), each with a different mix of sites per call: pass 1 sends the sites most cited first,
+ * passes 2 and 3 sort them by the sha256 of "<pass>:<site>". A site's votes are the valid types it got across the
+ * passes; its type is the one at least two passes agree on. With no two agreeing votes (three different types, or
+ * failed passes) the site stays untyped - nothing saved, the next prewarm asks again.
+ *
+ * Each reply item first says in a few words what the site covers or sells (`covers`, read and discarded - never
+ * stored, never shown), then gives the type. The prompt, the user message, the schema and the request are
+ * byte-identical to arm D of the test on 2026-12-10 (~/Documents/procerno_eval/site_types_fix_2026-12-10/): no
+ * tracker context, no site, brand or category examples.
  *
  * The views never call the model. After a prewarm, the run's types are written as ONE snapshot row
  *   site_type_run:<SITE_TYPE_VERSION>:<model>:<project id>:<run id>  ->  {"types": {[site]: type}}
@@ -29,8 +37,15 @@ import type { Project, Run } from "../types";
  * Keyless environments judge nothing and write nothing. Ledger purpose views:site_type.
  */
 
-// ty1 (2026-12-10): first rules. Bump when the prompt changes meaning; types then re-judge on the next prewarm.
-export const SITE_TYPE_VERSION = "ty1";
+// ty1 (2026-12-10): first rules - one call per site.
+// ty2 (2026-12-10): three passes with a different mix of sites per call, the type at least two agree on; each reply
+// item says what the site covers before its type; one rule added (a publication devoted to one field is specialist,
+// not news). Why: under ty1 a site's type moved with the mix of sites in its call (nerdwallet.com was saved as company)
+// and field publications were called news. Test: ~/Documents/procerno_eval/site_types_fix_2026-12-10/ (arm D).
+// Bump when the prompt changes meaning; types then re-judge on the next prewarm.
+export const SITE_TYPE_VERSION = "ty2";
+/** Passes per never-typed site: each a different mix of sites per call; the type is the one two passes agree on. */
+export const SITE_TYPE_PASSES = 3;
 /** The saved-tracker rule: a self-versioned verdict reads forever. */
 const CACHE_TTL_MS = 100 * 365 * 24 * 3600 * 1000;
 /** Calls in flight at once. */
@@ -45,7 +60,7 @@ export const siteTypeSnapshotKey = (projectId: string, runId: string, model = SI
 
 /** No site, brand or category examples (operating rule, 2026-10-03). */
 export const SITE_TYPE_SYSTEM =
-  "You decide what kind of website each site is. You are given websites that AI assistants cited, each with up to two of the addresses cited on it. Give each site exactly one type.\n" +
+  "You decide what kind of website each site is. You are given websites that AI assistants cited, each with up to two of the addresses cited on it. For each site, first say in a few words what it covers or sells, then give it exactly one type.\n" +
   "Types:\n" +
   "- company: the site of a company or brand that sells its own product or service, including its store, help pages, blog and any other content it publishes there.\n" +
   "- retail: a retailer, marketplace, reseller, deal, coupon or cashback site - it sells, or sends buyers to, products made by many other companies.\n" +
@@ -60,6 +75,7 @@ export const SITE_TYPE_SYSTEM =
   "- Judge what the site mainly is, not the one page cited. The addresses are only a hint.\n" +
   "- A company that mainly sells other companies' products is retail, not company.\n" +
   "- A company's own site stays company even when the page cited is an article or a comparison it published.\n" +
+  "- A publication devoted to one field is specialist, however broad the field. Having the word news in its name, or reporting news about its field, does not make a site news. news is only for general-interest outlets whose coverage spans many unrelated fields.\n" +
   "- Return every site exactly once, written exactly as given.";
 
 export function siteTypeUserMessage(sites: readonly SiteToCheck[]): string {
@@ -73,7 +89,7 @@ const SCHEMA = {
   properties: {
     sites: {
       type: "array",
-      items: { type: "object", additionalProperties: false, properties: { site: { type: "string" }, type: { type: "string", enum: TYPES_ENUM } }, required: ["site", "type"] },
+      items: { type: "object", additionalProperties: false, properties: { site: { type: "string" }, covers: { type: "string" }, type: { type: "string", enum: TYPES_ENUM } }, required: ["site", "covers", "type"] },
     },
   },
   required: ["sites"],
@@ -87,9 +103,9 @@ export type SiteTypeJudge = (input: { sites: readonly SiteToCheck[] }) => Promis
 const openaiSiteTypeJudge: SiteTypeJudge = async ({ sites }) => {
   const res = await openaiClient().chat.completions.create({
     model: SITE_TYPE_MODEL,
-    // As tested: completion cap 4000, reasoning off (gpt-6 / gpt-5 family; an override to another family gets the
-    // classic parameters).
-    ...(/^gpt-[5-9]/.test(SITE_TYPE_MODEL) ? { max_completion_tokens: 4000, reasoning_effort: "none" as const } : { temperature: 0, max_tokens: 4000 }),
+    // As tested: completion cap 6000 (the `covers` field lengthens the reply), reasoning off (gpt-6 / gpt-5 family; an
+    // override to another family gets the classic parameters).
+    ...(/^gpt-[5-9]/.test(SITE_TYPE_MODEL) ? { max_completion_tokens: 6000, reasoning_effort: "none" as const } : { temperature: 0, max_tokens: 6000 }),
     messages: [
       { role: "system", content: SITE_TYPE_SYSTEM },
       { role: "user", content: siteTypeUserMessage(sites) },
@@ -97,6 +113,7 @@ const openaiSiteTypeJudge: SiteTypeJudge = async ({ sites }) => {
     response_format: { type: "json_schema", json_schema: { name: "site_types", strict: true, schema: SCHEMA } },
   });
   if (res.choices[0]?.finish_reason === "length") throw new Error(`site type batch cut off (${sites.length} sites)`);
+  // `covers` is read and discarded: it only makes the model say what the site is before it types it.
   const parsed = JSON.parse(res.choices[0]?.message?.content ?? '{"sites":[]}') as { sites?: { site?: unknown; type?: unknown }[] };
   const out = new Map<string, string>();
   for (const r of parsed.sites ?? []) {
@@ -177,7 +194,7 @@ export interface SiteTypePlan {
   sites: CitedSite[];
   /** The saved types among them (global). */
   cached: Map<string, SiteType>;
-  /** The sites with no saved type, in the order they would be sent. */
+  /** The sites with no saved type, in the order pass 1 sends them (passes 2 and up reorder them: siteTypePassOrder). */
   misses: CitedSite[];
 }
 
@@ -196,34 +213,59 @@ export interface SiteTypeWarmCounts {
   sites: number;
   /** Already typed before this call (on any tracker). */
   cached: number;
-  /** Typed by this call. */
+  /** Typed by this call (at least two passes agreed). */
   judged: number;
-  /** Left untyped: a failed call, a site the reply left out twice or typed off the list, or out of time. */
+  /** Left untyped: no two passes agreed (three different types, or passes that gave no vote - a failed call, a site
+   * the reply left out twice or typed off the list, or out of time). */
   failed: number;
+  /** Model calls made (retries of left-out sites included). */
+  calls: number;
+}
+
+/** The order pass n sends the misses in: pass 1 most cited first (the plan's order), passes 2 and up sorted by the
+ * sha256 hex of "<n>:<site>" - a different mix of sites per call on each pass. */
+export function siteTypePassOrder<T extends { site: string }>(misses: readonly T[], n: number): T[] {
+  if (n === 1) return [...misses];
+  return [...misses].sort((a, b) => {
+    const ha = sha(`${n}:${a.site}`);
+    const hb = sha(`${n}:${b.site}`);
+    return ha < hb ? -1 : ha > hb ? 1 : 0;
+  });
+}
+
+/** The type at least two of a site's votes agree on, else null. */
+function majorityOf(votes: readonly SiteType[]): SiteType | null {
+  const n = new Map<SiteType, number>();
+  for (const v of votes) n.set(v, (n.get(v) ?? 0) + 1);
+  for (const v of votes) if ((n.get(v) ?? 0) >= 2) return v;
+  return null;
 }
 
 /**
  * Type the run's never-typed sites and write the run's snapshot. No key (and no injected judge) = a no-op that reads
- * nothing and writes nothing. A chunk that fails is skipped and logged, never thrown; a site the reply leaves out (or
- * types off the list) is sent once more on its own chunk, and still without a type is left untyped - never "other",
- * nothing cached, the next prewarm asks again.
+ * nothing and writes nothing. Each never-typed site is sent in SITE_TYPE_PASSES passes (a different mix of sites per
+ * call each pass) and takes the type at least two passes agree on. Within a pass, a site the reply leaves out (or types
+ * off the list) is sent once more on its own chunk; still without a type it gets no vote from that pass. A chunk that
+ * fails, or is not started before the deadline, gives its sites no vote from that pass - logged, never thrown. A site
+ * with no two agreeing votes is left untyped - never "other", nothing cached, the next prewarm asks again.
  */
 export async function prewarmSiteTypes(
   run: Run,
   project: Project,
   opts: { deadlineMs?: number; judge?: SiteTypeJudge } = {}
 ): Promise<SiteTypeWarmCounts> {
-  const zero: SiteTypeWarmCounts = { sites: 0, cached: 0, judged: 0, failed: 0 };
+  const zero: SiteTypeWarmCounts = { sites: 0, cached: 0, judged: 0, failed: 0, calls: 0 };
   const judge = opts.judge ?? (apiKeyConfigured() && /^gpt-/.test(SITE_TYPE_MODEL) ? openaiSiteTypeJudge : null);
   if (!judge) return zero;
   const plan = await planSiteTypeCheck(run, project);
   if (!plan || plan.sites.length === 0) return zero;
-  const counts: SiteTypeWarmCounts = { sites: plan.sites.length, cached: plan.cached.size, judged: 0, failed: 0 };
+  const counts: SiteTypeWarmCounts = { sites: plan.sites.length, cached: plan.cached.size, judged: 0, failed: 0, calls: 0 };
   const types = new Map(plan.cached);
   const meta = { brand: project.brand, category: project.category, projectId: project.id };
   const late = () => opts.deadlineMs !== undefined && Date.now() > opts.deadlineMs;
 
   const ask = async (chunk: readonly CitedSite[]): Promise<Map<string, SiteType>> => {
+    counts.calls++;
     const got = await judge({ sites: chunk.map(({ site, urls }) => ({ site, urls })) });
     const out = new Map<string, SiteType>();
     for (const s of chunk) {
@@ -232,19 +274,21 @@ export async function prewarmSiteTypes(
     }
     return out;
   };
-  const chunks: CitedSite[][] = [];
-  for (let i = 0; i < plan.misses.length; i += SITE_CHUNK) chunks.push(plan.misses.slice(i, i + SITE_CHUNK));
+  // Every chunk of every pass in one queue, pass 1 first; votes[site][pass - 1] = the type that pass gave it.
+  const jobs: { pass: number; chunk: CitedSite[] }[] = [];
+  for (let pass = 1; pass <= SITE_TYPE_PASSES; pass++) {
+    const order = siteTypePassOrder(plan.misses, pass);
+    for (let i = 0; i < order.length; i += SITE_CHUNK) jobs.push({ pass, chunk: order.slice(i, i + SITE_CHUNK) });
+  }
+  const votes = new Map<string, (SiteType | undefined)[]>(plan.misses.map((s) => [s.site, new Array(SITE_TYPE_PASSES).fill(undefined)]));
 
   await withCostContext({ purpose: "views:site_type", projectId: project.id }, async () => {
     let next = 0;
     await Promise.all(
-      Array.from({ length: Math.min(CONCURRENCY, chunks.length) }, async () => {
-        while (next < chunks.length) {
-          const chunk = chunks[next++];
-          if (late()) {
-            counts.failed += chunk.length;
-            continue;
-          }
+      Array.from({ length: Math.min(CONCURRENCY, jobs.length) }, async () => {
+        while (next < jobs.length) {
+          const { pass, chunk } = jobs[next++];
+          if (late()) continue; // not started before the deadline: no vote from this pass
           try {
             const got = await ask(chunk);
             const omitted = chunk.filter((s) => !got.has(s.site));
@@ -252,27 +296,32 @@ export async function prewarmSiteTypes(
               try {
                 for (const [s, t] of await ask(omitted)) got.set(s, t);
               } catch (err) {
-                console.error(`site type check: retry of ${omitted.length} omitted sites failed for ${project.id}:`, err);
+                console.error(`site type check: pass ${pass} retry of ${omitted.length} omitted sites failed for ${project.id}:`, err);
               }
             }
-            for (const s of chunk) {
-              const t = got.get(s.site);
-              if (!t) {
-                counts.failed++;
-                continue;
-              }
-              types.set(s.site, t);
-              counts.judged++;
-              await store.cacheSet(siteTypeKey(s.site), JSON.stringify({ type: t }), meta).catch(() => {});
+            for (const [s, t] of got) {
+              const v = votes.get(s);
+              if (v) v[pass - 1] = t;
             }
           } catch (err) {
-            counts.failed += chunk.length;
-            console.error(`site type check: a chunk of ${chunk.length} sites failed for ${project.id}:`, err);
+            console.error(`site type check: pass ${pass}, a chunk of ${chunk.length} sites failed for ${project.id}:`, err);
           }
         }
       })
     );
   });
+
+  for (const s of plan.misses) {
+    const v = (votes.get(s.site) ?? []).filter((t): t is SiteType => t !== undefined);
+    const t = majorityOf(v);
+    if (!t) {
+      counts.failed++;
+      continue;
+    }
+    types.set(s.site, t);
+    counts.judged++;
+    await store.cacheSet(siteTypeKey(s.site), JSON.stringify({ type: t, votes: v }), meta).catch(() => {});
+  }
 
   // The run's snapshot: every checked site with a type, sorted, no timestamp - an unchanged set writes the same row,
   // so the views' key does not move.

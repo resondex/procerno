@@ -19,7 +19,8 @@
  * written for $0, and a wording deploy pays what the first click would
  * have. Pass --no-written to skip that part. Before the passes it runs the site owner check on each tracker's
  * shown run (site_owner.ts prewarmSiteOwners): never-checked sites cost one gpt-6-luna call per ~40 (pennies); the
- * site type check (site_type.ts prewarmSiteTypes): never-typed sites, same price, a type shared by every tracker; and it
+ * site type check (site_type.ts prewarmSiteTypes): never-typed sites, three calls per ~40 (three passes, the type two
+ * agree on), a type shared by every tracker; and it
  * saves where each answer's text points to its sources (source_ties_run.ts prewarmSourceTies - no model, no spend).
  */
 import fs from "node:fs";

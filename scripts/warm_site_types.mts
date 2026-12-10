@@ -7,15 +7,16 @@
  *   npx tsx scripts/warm_site_types.mts --dry Jira       # trackers whose brand contains an argument
  *   npx tsx scripts/warm_site_types.mts Jira Netflix     # SPENDS
  *
- * SPENDS: sites cited by at least three answers with no saved type go to SITE_TYPE_MODEL (default gpt-6-luna), 40
- * sites per call - pennies a tracker, ledger purpose views:site_type. Needs a per-run go like every API spend; a live
+ * SPENDS: sites cited by at least three answers with no saved type go to SITE_TYPE_MODEL (default gpt-6-luna) in
+ * three passes, each a different mix of ~40 sites per call - three calls per ~40 sites, and the type is the one two
+ * passes agree on - pennies a tracker, ledger purpose views:site_type. Needs a per-run go like every API spend; a live
  * run needs at least one brand argument. A type is the same on every tracker (one global verdict per site), so a site
  * typed for one tracker is never sent again for another, and a rerun on a typed tracker makes no call. A live run also
  * writes the run's type snapshot, which re-keys the Data page's workbench view once.
  *
  * --dry makes no call and writes nothing: per tracker, how many sites would be typed, how many already have a type
- * (on any tracker), the calls the rest would take, and - for the first tracker with anything to send - the full prompt
- * of the first call. The totals count a site once per tracker that cites it, so a site shared by two untyped trackers
+ * (on any tracker), the calls the rest would take (three passes, so three times the chunks, before any retry of a
+ * left-out site), and - for the first tracker with anything to send - the full prompt of the first call of pass 1. The totals count a site once per tracker that cites it, so a site shared by two untyped trackers
  * is counted twice there but sent once in a live run done tracker by tracker.
  *
  * Env: .env.local fills only variables not already set, so a fixture run blanks DATABASE_URL and the keys on the
@@ -67,20 +68,20 @@ for (const project of projects) {
   if (dry) {
     const plan = await ty.planSiteTypeCheck(run, project);
     if (!plan) continue;
-    const calls = Math.ceil(plan.misses.length / owner.SITE_CHUNK);
+    const calls = ty.SITE_TYPE_PASSES * Math.ceil(plan.misses.length / owner.SITE_CHUNK);
     tot.sites += plan.sites.length;
     tot.cached += plan.cached.size;
     tot.misses += plan.misses.length;
     tot.calls += calls;
     console.log(
       `${project.brand} (run ${String(run.id).slice(0, 8)}): ${plan.sites.length} sites cited by ${owner.SITE_MIN_ANSWERS}+ answers, ` +
-        `${plan.cached.size} already typed, ${plan.misses.length} to type in ${calls} call(s). ` +
+        `${plan.cached.size} already typed, ${plan.misses.length} to type in ${calls} call(s) over ${ty.SITE_TYPE_PASSES} passes. ` +
         `Most cited: ${plan.sites.slice(0, 6).map((s: { site: string; answers: number }) => `${s.site} ${s.answers}`).join(", ")}`
     );
     if (!shownPrompt && plan.misses.length > 0) {
       shownPrompt = true;
       const first = plan.misses.slice(0, owner.SITE_CHUNK);
-      console.log(`\n--- the first call's prompt (${project.brand}, ${first.length} sites) ---`);
+      console.log(`\n--- the first call's prompt, pass 1 (${project.brand}, ${first.length} sites) ---`);
       console.log(`[system]\n${ty.SITE_TYPE_SYSTEM}\n`);
       console.log(`[user]\n${ty.siteTypeUserMessage(first)}`);
       console.log(`--- end of prompt ---\n`);
@@ -89,7 +90,7 @@ for (const project of projects) {
   }
   const t0 = Date.now();
   const w = await ty.prewarmSiteTypes(run, project, { deadlineMs: Date.now() + 5 * 60 * 1000 });
-  console.log(`${project.brand}: ${w.judged} typed, ${w.cached} already typed, ${w.failed} left, of ${w.sites} sites (${((Date.now() - t0) / 1000).toFixed(1)}s)`);
+  console.log(`${project.brand}: ${w.judged} typed, ${w.cached} already typed, ${w.failed} left, of ${w.sites} sites - ${w.calls} call(s) (${((Date.now() - t0) / 1000).toFixed(1)}s)`);
 }
 if (dry) console.log(`\nTotal: ${tot.sites} sites, ${tot.cached} already typed, ${tot.misses} to type in ${tot.calls} call(s).`);
 process.exit(0);

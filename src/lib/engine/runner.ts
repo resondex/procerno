@@ -673,9 +673,9 @@ async function finalizeHeld(runId: string, run: Run, project: Project): Promise<
   }
   // What kind of site each cited site is (site_type.ts): the run's never-typed sites (a type is global - a site typed
   // for any tracker is a cache hit), so the Data page's site-type numbers read a saved check. No key is a no-op.
-  // 60s soft budget, clamped like the owner check above.
+  // Three passes per site (three times the owner check's calls), so a 90s soft budget, clamped like the owner check above.
   try {
-    const ty = await prewarmSiteTypes(run, project, { deadlineMs: Math.min(Date.now() + 60_000, finalizeStart + 240_000) });
+    const ty = await prewarmSiteTypes(run, project, { deadlineMs: Math.min(Date.now() + 90_000, finalizeStart + 240_000) });
     if (ty.judged > 0 || ty.failed > 0) console.log(`site type check: ${ty.judged} judged, ${ty.cached} cached, ${ty.failed} left of ${ty.sites} sites`);
   } catch (err) {
     console.error("site type check failed:", err);
