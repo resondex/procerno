@@ -15,6 +15,9 @@ import { T } from "@/app/projects/[id]/type_scale";
  *  3. wordings - ten per question, written under the Scan rule sets; a short term gets a repeat count instead;
  *  4. your material - the sites that count as yours and your named pieces;
  *  5. assistants and the search setting.
+ * Since 2026-12-11 a prompt may sit in a group (and a group in a larger group) and carry a short label, and a
+ * situation may be followed by several questions: the situation gets its ten wordings and each question is attached,
+ * as written, to every one of them. Unused, the page works exactly as before.
  * Creating makes a project of kind "scan" and opens it. No run is started.
  */
 
@@ -41,7 +44,27 @@ interface Row {
   origin: "engine" | "customer";
   repeats: number;
   wordings: Wording[] | null;
+  /** The group's name ("" = no group) and a short label ("" = none). */
+  group: string;
+  label: string;
 }
+type QKind = "scan_choice" | "scan_find";
+interface PairQuestion {
+  id: number;
+  label: string;
+  text: string;
+  kind: QKind | null;
+  kindSuggested: QKind | null;
+}
+/** A situation followed by several questions: the situation's wordings (null = not written yet) and its questions. */
+interface Pair {
+  id: number;
+  group: string;
+  situation: string;
+  wordings: Wording[] | null;
+  questions: PairQuestion[];
+}
+const PAIR_QUESTIONS_MAX = 6;
 
 const lines = (s: string) => s.split("\n").map((l) => l.trim()).filter(Boolean);
 
@@ -69,6 +92,9 @@ export default function ScanSetup({
   const [profileNote, setProfileNote] = useState<string | null>(null);
 
   const [rows, setRows] = useState<Row[]>([]);
+  const [pairs, setPairs] = useState<Pair[]>([]);
+  /** Level 1 group name (case-blind key) -> the larger group it is part of. */
+  const [partOf, setPartOf] = useState<Record<string, string>>({});
   const [paste, setPaste] = useState("");
   const [busy, setBusy] = useState<string | null>(null);
   const [note, setNote] = useState<string | null>(null);
@@ -108,7 +134,7 @@ export default function ScanSetup({
       texts.forEach((t, i) => {
         if (seen.has(t.toLowerCase())) return;
         seen.add(t.toLowerCase());
-        add.push({ id: nextId.current++, seed: t, kind: kinds[i] ?? null, kindSuggested: kinds[i] ?? null, origin, repeats: termRepeats, wordings: null });
+        add.push({ id: nextId.current++, seed: t, kind: kinds[i] ?? null, kindSuggested: kinds[i] ?? null, origin, repeats: termRepeats, wordings: null, group: "", label: "" });
       });
       return [...prev, ...add];
     });
@@ -184,15 +210,92 @@ export default function ScanSetup({
     );
   }
 
+  const patchPair = (id: number, p: Partial<Pair>) => setPairs((prev) => prev.map((x) => (x.id === id ? { ...x, ...p } : x)));
+  const patchQuestion = (pid: number, qid: number, p: Partial<PairQuestion>) =>
+    setPairs((prev) => prev.map((x) => (x.id === pid ? { ...x, questions: x.questions.map((q) => (q.id === qid ? { ...q, ...p } : q)) } : x)));
+  const newQuestion = (): PairQuestion => ({ id: nextId.current++, label: "", text: "", kind: null, kindSuggested: null });
+  const addPair = () => setPairs((prev) => [...prev, { id: nextId.current++, group: "", situation: "", wordings: null, questions: [newQuestion(), newQuestion()] }]);
+
+  /** A question's kind, read from the question alone (the rule, else the cached suggestion). A short term is never a
+   * question after a situation. */
+  async function suggestQuestionKind(pid: number, q: PairQuestion) {
+    if (q.kind || !q.text.trim()) return;
+    const r = await fetch("/api/scan/kinds", { method: "POST", headers, body: JSON.stringify({ texts: [q.text.trim()] }) }).catch(() => null);
+    const j = r ? await r.json().catch(() => null) : null;
+    const k = Array.isArray(j?.kinds) ? (j.kinds[0] as Kind | null) : null;
+    if (k === "scan_choice" || k === "scan_find") patchQuestion(pid, q.id, { kind: k, kindSuggested: k });
+  }
+
+  async function writeSituationWordings(p: Pair) {
+    if (!ready || !p.situation.trim()) return;
+    setBusy(`pair${p.id}`);
+    setNote(null);
+    const r = await fetch("/api/scan/wordings", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ brand: brand.trim(), category: category.trim(), competitors, audience: audience.trim() || undefined, questions: [{ kind: "scan_context", text: p.situation.trim() }] }),
+    }).catch(() => null);
+    const j = r ? await r.json().catch(() => null) : null;
+    setBusy(null);
+    if (!r?.ok || !Array.isArray(j?.wordings)) {
+      setNote(j?.error ?? "The situation's wordings did not come back - try again, or write them yourself.");
+      return;
+    }
+    patchPair(p.id, { wordings: ((j.wordings[0] ?? []) as { text: string; asker: string }[]).map((w) => ({ text: w.text, asker: w.asker ?? null })) });
+  }
+
+  function editSituationWording(pid: number, k: number, text: string) {
+    setPairs((prev) =>
+      prev.map((p) => {
+        if (p.id !== pid || !p.wordings) return p;
+        const ws = p.wordings.map((w, i) => {
+          if (i !== k) return w;
+          const engineText = w.engineText ?? (w.edited ? undefined : w.text);
+          return { ...w, text, engineText, edited: engineText !== undefined && engineText !== text };
+        });
+        return { ...p, wordings: ws };
+      })
+    );
+  }
+
+  // Groups: every level 1 name in use (prompts and situations), first spelling kept, matched case-blind.
+  const groupNames: string[] = [];
+  for (const g of [...rows.map((r) => r.group), ...pairs.map((p) => p.group)]) {
+    const t = g.trim();
+    if (t && !groupNames.some((x) => x.toLowerCase() === t.toLowerCase())) groupNames.push(t);
+  }
+  const largerNames: string[] = [];
+  for (const g of groupNames) {
+    const t = (partOf[g.toLowerCase()] ?? "").trim();
+    if (t && !largerNames.some((x) => x.toLowerCase() === t.toLowerCase())) largerNames.push(t);
+  }
+  const pairProblem = (p: Pair): string | null => {
+    if (!p.group.trim()) return "name the group";
+    if (!p.situation.trim()) return "write the situation";
+    if (p.situation.includes("?")) return "the situation is a statement - put questions below";
+    const qs = p.questions.filter((q) => q.text.trim() || q.label.trim());
+    if (qs.length === 0) return "add a question";
+    if (qs.some((q) => !q.text.trim() || !q.label.trim())) return "every question needs a label and its text";
+    if (qs.some((q) => !q.kind)) return "pick a kind for every question";
+    const labels = qs.map((q) => q.label.trim().toLowerCase());
+    if (new Set(labels).size !== labels.length) return "two questions share a label";
+    return null;
+  };
+
   const parsedPieces = lines(pieces).map((l) => {
     const [n, ...forms] = l.split(/[|,;]/).map((x) => x.trim()).filter(Boolean);
     return { name: n, forms };
   }).filter((p) => p.name);
 
   const missingKind = rows.some((r) => !r.kind);
-  const canCreate = ready && rows.length > 0 && !missingKind && selected.length > 0 && !creating;
+  const pairsOk = pairs.every((p) => !pairProblem(p));
+  const canCreate = ready && rows.length + pairs.length > 0 && !missingKind && pairsOk && selected.length > 0 && !creating;
+  const pairQuestions = (p: Pair) => p.questions.filter((q) => q.text.trim());
+  const pairPrompts = pairs.reduce((s, p) => s + pairQuestions(p).length, 0);
   const searchEngines = selected.filter((id) => engines.find((e) => e.id === id)?.mode === "search").length;
-  const answersPerAssistant = rows.reduce((s, r) => s + (r.kind === "scan_term" ? r.repeats : 1 + (r.wordings?.filter((w) => w.text.trim()).length ?? 0)), 0);
+  const answersPerAssistant =
+    rows.reduce((s, r) => s + (r.kind === "scan_term" ? r.repeats : 1 + (r.wordings?.filter((w) => w.text.trim()).length ?? 0)), 0) +
+    pairs.reduce((s, p) => s + pairQuestions(p).length * (1 + (p.wordings?.filter((w) => w.text.trim()).length ?? 0)), 0);
 
   async function create() {
     if (!canCreate) return;
@@ -214,7 +317,21 @@ export default function ScanSetup({
         origin: r.origin,
         repeats: r.kind === "scan_term" ? r.repeats : null,
         wordings: r.kind === "scan_term" ? [] : (r.wordings ?? []).filter((w) => w.text.trim()).map((w) => ({ text: w.text.trim(), asker: w.asker, ...(w.edited && w.engineText ? { engineText: w.engineText, edited: true } : {}) })),
+        ...(r.group.trim() ? { group: r.group.trim() } : {}),
+        ...(r.label.trim() ? { label: r.label.trim() } : {}),
       })),
+      ...(pairs.length > 0 && {
+        pairs: pairs.map((p) => ({
+          group: p.group.trim(),
+          situation: p.situation.trim(),
+          situationWordings: (p.wordings ?? []).filter((w) => w.text.trim()).map((w) => ({ text: w.text.trim(), asker: w.asker, ...(w.edited && w.engineText ? { engineText: w.engineText, edited: true } : {}) })),
+          questions: pairQuestions(p).map((q) => ({ label: q.label.trim(), text: q.text.trim(), kind: q.kind, kindSuggested: q.kindSuggested })),
+        })),
+      }),
+      ...(groupNames.length > 0 && {
+        groups: groupNames.map((g) => ({ name: g, parent: (partOf[g.toLowerCase()] ?? "").trim() || null })),
+        level2: largerNames.map((name) => ({ name })),
+      }),
       assets: parsedPieces,
       ownSites: lines(sites.replace(/,/g, "\n")),
     };
@@ -319,10 +436,170 @@ export default function ScanSetup({
                     times on each assistant, as typed - never reworded
                   </label>
                 )}
+                <div className="flex flex-wrap items-center gap-3">
+                  <label className={`flex items-center gap-1.5 ${T.cap} text-ink-2`}>
+                    Group
+                    <input className="input w-44 py-0.5" list="scan-groups" maxLength={80} value={r.group} onChange={(e) => patch(r.id, { group: e.target.value })} placeholder="none" />
+                  </label>
+                  <label className={`flex items-center gap-1.5 ${T.cap} text-ink-2`}>
+                    Label
+                    <input className="input w-40 py-0.5" maxLength={60} value={r.label} onChange={(e) => patch(r.id, { label: e.target.value })} placeholder="optional" />
+                  </label>
+                </div>
               </li>
             ))}
           </ul>
         )}
+
+        <div className="grid gap-2 border-t border-line pt-4">
+          <div className={T.title}>A situation with several questions</div>
+          <p className={`${T.cap} text-ink-3`}>
+            Write who is asking and what is going on once, then the questions that follow it. The situation gets {wordingsPer} wordings; each question is asked after every one of them, as you wrote it, so its answers compare like for like. Give each question a short label - questions with the same label in different groups line up side by side in the results.
+          </p>
+          <div>
+            <button type="button" className={btn} disabled={busy !== null} onClick={addPair}>
+              Add a situation with several questions
+            </button>
+          </div>
+          {pairs.map((p) => {
+            const problem = pairProblem(p);
+            const qs = pairQuestions(p);
+            return (
+              <div key={p.id} className="rounded-lg border border-line p-3 grid gap-3">
+                <div className="flex items-start justify-between gap-3">
+                  <label className="grid gap-1 text-sm font-medium">
+                    Group
+                    <input className="input w-60" list="scan-groups" maxLength={80} value={p.group} onChange={(e) => patchPair(p.id, { group: e.target.value })} placeholder="Name the group" />
+                  </label>
+                  <button type="button" className="text-[12px] text-ink-3 hover:text-danger" onClick={() => setPairs((prev) => prev.filter((x) => x.id !== p.id))}>Remove</button>
+                </div>
+                <label className="grid gap-1 text-sm font-medium">
+                  The situation
+                  <textarea
+                    className="input min-h-16 w-full"
+                    maxLength={2000}
+                    value={p.situation}
+                    onChange={(e) => patchPair(p.id, { situation: e.target.value, wordings: null })}
+                    placeholder="Who is asking and what is going on - a statement, no question"
+                  />
+                </label>
+                <div className="grid gap-2">
+                  <div className={`${T.cap} font-medium text-ink-2`}>The questions that follow it</div>
+                  {p.questions.map((q) => (
+                    <div key={q.id} className="grid gap-1.5 rounded-md border border-line p-2">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <input className="input w-40 py-0.5 text-[13px]" maxLength={60} value={q.label} onChange={(e) => patchQuestion(p.id, q.id, { label: e.target.value })} placeholder="Label" />
+                        {(["scan_find", "scan_choice"] as QKind[]).map((k) => (
+                          <button
+                            key={k}
+                            type="button"
+                            onClick={() => patchQuestion(p.id, q.id, { kind: k })}
+                            className={`rounded-full border px-2.5 py-0.5 text-[12px] font-medium ${q.kind === k ? "border-[var(--color-primary)] bg-primary-soft text-primary" : "border-line text-ink-2 hover:border-ink-3"}`}
+                          >
+                            {KIND_LABEL[k]}
+                            {q.kindSuggested === k ? " · suggested" : ""}
+                          </button>
+                        ))}
+                        {p.questions.length > 1 && (
+                          <button type="button" className="text-[12px] text-ink-3 hover:text-danger" onClick={() => patchPair(p.id, { questions: p.questions.filter((x) => x.id !== q.id) })}>Remove</button>
+                        )}
+                      </div>
+                      <input
+                        className="input w-full py-1 text-[13px]"
+                        maxLength={2000}
+                        value={q.text}
+                        onChange={(e) => patchQuestion(p.id, q.id, { text: e.target.value, ...(q.kind === q.kindSuggested ? { kind: null, kindSuggested: null } : {}) })}
+                        onBlur={() => void suggestQuestionKind(p.id, q)}
+                        placeholder="The question, as it is asked after the situation"
+                      />
+                    </div>
+                  ))}
+                  {p.questions.length < PAIR_QUESTIONS_MAX && (
+                    <button type="button" className="justify-self-start text-[12px] text-primary" onClick={() => patchPair(p.id, { questions: [...p.questions, newQuestion()] })}>
+                      Add a question ({p.questions.length + 1} of {PAIR_QUESTIONS_MAX})
+                    </button>
+                  )}
+                </div>
+                <div className="grid gap-1.5">
+                  <div className="flex flex-wrap items-center gap-3">
+                    <button type="button" className={btn} disabled={!ready || busy !== null || !p.situation.trim() || p.situation.includes("?")} onClick={() => void writeSituationWordings(p)}>
+                      {busy === `pair${p.id}` ? "Writing..." : p.wordings ? "Write the wordings again" : "Write the wordings"}
+                    </button>
+                    <span className={`${T.cap} text-ink-3`}>
+                      {qs.length} prompt{qs.length === 1 ? "" : "s"}, each asked in {1 + (p.wordings?.filter((w) => w.text.trim()).length ?? 0)} wording{(p.wordings?.filter((w) => w.text.trim()).length ?? 0) === 0 ? "" : "s"}
+                    </span>
+                  </div>
+                  {p.wordings && (
+                    <>
+                      <div className={`${T.cap} text-ink-3`}>The situation, as it is asked:</div>
+                      <div className={`${T.body} text-ink`}>{p.situation.trim()}</div>
+                      {p.wordings.map((w, k) => (
+                        <div key={k} className="grid gap-0.5">
+                          <input className="input w-full py-1 text-[13px]" value={w.text} onChange={(e) => editSituationWording(p.id, k, e.target.value)} />
+                          {w.edited && <span className={`${T.cap} text-ink-3`}>Edited - the engine wrote: {w.engineText}</span>}
+                        </div>
+                      ))}
+                      {p.wordings.length < wordingsPer - 1 && (
+                        <button type="button" className="justify-self-start text-[12px] text-primary" onClick={() => patchPair(p.id, { wordings: [...(p.wordings ?? []), { text: "", asker: null }] })}>
+                          Add a wording ({p.wordings.length + 2} of {wordingsPer})
+                        </button>
+                      )}
+                      {qs.length > 0 && (
+                        <>
+                          <div className={`${T.cap} text-ink-3`}>Then each of these, after every situation above:</div>
+                          <ul className="grid gap-0.5 pl-4">
+                            {qs.map((q) => (
+                              <li key={q.id} className={`${T.body} list-disc text-ink-2`}>
+                                {q.label.trim() ? <span className="font-medium">{q.label.trim()}: </span> : null}
+                                {q.text.trim()}
+                              </li>
+                            ))}
+                          </ul>
+                        </>
+                      )}
+                    </>
+                  )}
+                </div>
+                {problem && <span className={`${T.cap} text-danger`}>To finish: {problem}.</span>}
+              </div>
+            );
+          })}
+        </div>
+
+        {groupNames.length > 0 && (
+          <div className="grid gap-2 border-t border-line pt-4">
+            <div className={T.title}>Groups</div>
+            <p className={`${T.cap} text-ink-3`}>A group can be part of a larger group. Leave it empty for none.</p>
+            <ul className="grid gap-1.5">
+              {groupNames.map((g) => (
+                <li key={g.toLowerCase()} className="flex flex-wrap items-center gap-2">
+                  <span className={`${T.body} min-w-40 text-ink`}>{g}</span>
+                  <label className={`flex items-center gap-1.5 ${T.cap} text-ink-2`}>
+                    Part of
+                    <input
+                      className="input w-48 py-0.5"
+                      list="scan-larger"
+                      maxLength={80}
+                      value={partOf[g.toLowerCase()] ?? ""}
+                      onChange={(e) => setPartOf((prev) => ({ ...prev, [g.toLowerCase()]: e.target.value }))}
+                      placeholder="none"
+                    />
+                  </label>
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
+        <datalist id="scan-groups">
+          {groupNames.map((g) => (
+            <option key={g} value={g} />
+          ))}
+        </datalist>
+        <datalist id="scan-larger">
+          {largerNames.map((g) => (
+            <option key={g} value={g} />
+          ))}
+        </datalist>
       </section>
 
       <section className={section}>
@@ -407,8 +684,12 @@ export default function ScanSetup({
           <input className="input w-full" maxLength={120} value={name} onChange={(e) => setName(e.target.value)} placeholder={brand.trim() ? `${brand.trim()} - Scan` : ""} />
         </label>
         <p className={`${T.sec}`}>
-          {rows.length} prompt{rows.length === 1 ? "" : "s"}, {answersPerAssistant} answers per assistant, {selected.length} assistant{selected.length === 1 ? "" : "s"}
-          {questions.some((q) => !q.wordings || q.wordings.filter((w) => w.text.trim()).length < wordingsPer - 1) ? " - some questions have fewer than ten wordings" : ""}.
+          {rows.length + pairPrompts} prompt{rows.length + pairPrompts === 1 ? "" : "s"}, {answersPerAssistant} answers per assistant, {selected.length} assistant{selected.length === 1 ? "" : "s"}
+          {questions.some((q) => !q.wordings || q.wordings.filter((w) => w.text.trim()).length < wordingsPer - 1) ||
+          pairs.some((p) => !p.wordings || p.wordings.filter((w) => w.text.trim()).length < wordingsPer - 1)
+            ? " - some questions have fewer than ten wordings"
+            : ""}
+          .
         </p>
         {createErr && <p className={`${T.cap} text-danger`}>{createErr}</p>}
         <div>

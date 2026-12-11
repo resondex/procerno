@@ -30,7 +30,9 @@ import type { Project, Run } from "../types";
  * Not here (Phase 2 or separate to-dos): what a citation supports (line-level reads), kinds of site.
  */
 
-export const SCAN_RESULTS_VERSION = "sr2";
+/** sr3 (2026-12-11): groups and labels - a "By group" tree and a by-label grid, served only when the setup record
+ * carries groups; every other field is unchanged. */
+export const SCAN_RESULTS_VERSION = "sr3";
 
 /** Ranked list lengths. */
 const BRAND_TOP = 10;
@@ -140,6 +142,68 @@ export interface ScanKindRow {
   pieces: ScanNum | null;
 }
 
+/** The numbers a prompt family or a group carries (2026-12-11). A group's numbers are its families' answers pooled
+ * (numerators over bases), never an average of rows. share / picked only where the node holds "asks what to get"
+ * families (counted over those families alone). */
+export interface ScanNodeNums {
+  answers: ScanNum;
+  you: ScanNum;
+  others: ScanBrandRow[];
+  cited: ScanNum | null;
+  share: ScanNum | null;
+  picked: ScanNum | null;
+}
+
+export interface ScanGroupFamily extends ScanNodeNums {
+  intentId: string;
+  text: string;
+  kind: ScanKind;
+  label: string | null;
+  /** A paired family: the situation and the question it joins. */
+  pair: { situation: string; question: string } | null;
+}
+
+export interface ScanGroupL1 {
+  /** null = the bucket of families in no group. */
+  id: string | null;
+  name: string | null;
+  /** null on the bucket (it is not a group). */
+  nums: ScanNodeNums | null;
+  families: ScanGroupFamily[];
+}
+
+export interface ScanGroupL2 {
+  /** null = the bucket of groups that are part of no larger group. */
+  id: string | null;
+  name: string | null;
+  nums: ScanNodeNums | null;
+  groups: ScanGroupL1[];
+}
+
+/** One cell of the by-label grid: the family's (or, where a row pools several, the pooled) "you named", and your share
+ * of picks where the cell holds "asks what to get" families. */
+export interface ScanLabelCell {
+  you: ScanNum;
+  share: ScanNum | null;
+}
+
+export interface ScanLabelRow {
+  /** "group" = a level 1 group; "pool" = a level 2 group's groups pooled; "all" = every group pooled. */
+  kind: "group" | "pool" | "all";
+  id: string | null;
+  name: string;
+  /** The level 2 group a "group" row sits under (null = none). */
+  parent: string | null;
+  /** One cell per label, in `labels` order; null = the row has no family with that label. */
+  cells: (ScanLabelCell | null)[];
+}
+
+export interface ScanByLabel {
+  /** Labels as first written, matched case-blind. */
+  labels: string[];
+  rows: ScanLabelRow[];
+}
+
 export interface ScanResultsView {
   version: string;
   runId: string;
@@ -166,19 +230,41 @@ export interface ScanResultsView {
   searches: ScanSearches | null;
   byAssistant: ScanAssistantRow[];
   byKind: ScanKindRow[];
+  /** Only when the setup record has groups (2026-12-11). */
+  groups?: ScanGroupL2[];
+  /** Only when two or more level 1 groups share labels. */
+  byLabel?: ScanByLabel;
+}
+
+/** A group in the setup record (version 2). A level 1 group may be part of one level 2 group. */
+export interface ScanSetupGroup {
+  id: string;
+  name: string;
+  level: 1 | 2;
+  /** A level 1 group's level 2 group id; always null on a level 2 group. */
+  parent: string | null;
 }
 
 /** The setup record a Scan stores in projects.setup_decision (scan_setup route, scripts/load_ms_scan.mts). */
 export interface ScanSetupRecord {
   kind: "scan";
-  version: 1;
+  /** 1 = a flat list; 2 (2026-12-11) = groups, labels or paired prompts. Version 1 records read unchanged. */
+  version: 1 | 2;
+  /** Version 2 only. */
+  groups?: ScanSetupGroup[];
   prompts: {
+    /** The family's first wording - for a paired family, the situation and the question joined with one space (the
+     * intent's text: the results match on it). */
     seed: string;
     kind: ScanKind;
     kindSuggested?: ScanKind | null;
     origin: "engine" | "customer";
     repeats?: number | null;
     wordings?: { text: string; asker?: string | null; engineText?: string; edited?: boolean }[];
+    /** Version 2: the level 1 group id, null = ungrouped. */
+    group?: string | null;
+    label?: string | null;
+    pair?: { id: string; situation: string; question: string; situationWordings: string[] } | null;
   }[];
 }
 
@@ -215,7 +301,7 @@ function refsOf(hit: AnswerFact[], find: (f: AnswerFact) => string): AnswerRef[]
 /** The number for (measure, subject, scope), with the floor applied. Exported for the check. */
 export function scanNum(book: FactBook, measure: string, subject: string, scope: Scope, find: (f: AnswerFact) => string = () => ""): ScanNum {
   // The base-size rule, enforced where every number is made.
-  if (scope.intent !== undefined && scope.engines !== undefined && scope.engines.length === 1)
+  if ((scope.intent !== undefined || scope.intents?.length === 1) && scope.engines !== undefined && scope.engines.length === 1)
     throw new Error("scan results: one assistant on one question is never a number (base-size rule)");
   const f = book.fact(measure, subject, scope);
   const { hit } = book.answers(measure, subject, scope);
@@ -435,6 +521,26 @@ export async function computeScanResults(data: ViewData, opts: ViewRequest = {})
     };
   });
 
+  // Groups and labels (2026-12-11): only when the setup record carries groups.
+  const kindOfIntent = new Map(promptRows.map((p) => [p.intentId, p.kind]));
+  const grouped = setup?.version === 2 && (setup.groups?.length ?? 0) > 0 ? groupBlocks(setup, promptRows, (ids, single) => {
+    const kindOf = kindOfIntent;
+    const kindsIn = SCAN_KINDS.filter((k) => ids.some((id) => kindOf.get(id) === k));
+    const scope: Scope = single ? { types: [kindOf.get(ids[0])!], intent: ids[0] } : { types: kindsIn, intents: ids };
+    const idSet = new Set(ids);
+    const rows = scanFacts.filter((f) => idSet.has(f.intentId));
+    const choice = ids.filter((id) => kindOf.get(id) === "scan_choice");
+    const ch: Scope | null = choice.length === 0 ? null : single ? { types: ["scan_choice"], intent: ids[0] } : { types: ["scan_choice"], intents: choice };
+    return {
+      answers: scanNum(book, "answers", "ai", scope),
+      you: scanNum(book, "named", "you", scope, youFind),
+      others: brandRows(namedKeys(rows, target), scope, "named", PROMPT_BRANDS),
+      cited: rows.some((f) => (f.sources?.length ?? 0) > 0) ? scanNum(book, "cites_site_of", "you", scope) : null,
+      share: ch ? scanNum(book, "share_of_picks", "you", ch, youFind) : null,
+      picked: ch ? scanNum(book, "picked", "you", ch, youFind) : null,
+    };
+  }) : null;
+
   const origins = new Set(promptRows.map((p) => p.origin).filter((o): o is "engine" | "customer" => o !== null));
   const origin = origins.size === 0 ? "unknown" : origins.size === 2 ? "both" : [...origins][0];
 
@@ -461,7 +567,99 @@ export async function computeScanResults(data: ViewData, opts: ViewRequest = {})
     searches,
     byAssistant,
     byKind,
+    ...(grouped ? { groups: grouped.groups } : {}),
+    ...(grouped?.byLabel ? { byLabel: grouped.byLabel } : {}),
   };
+}
+
+/**
+ * The "By group" tree and the by-label grid (2026-12-11). `nums(ids, single)` makes a node's numbers: a single
+ * family keeps the flat list's own scope (the same fact ids), a group pools its families' answers (scope `intents`).
+ * Record prompts are matched to intents by the seed's text, as `origin` is. Tree: each level 2 group in record order
+ * with its level 1 groups, then a bucket (no numbers) for level 1 groups in no larger group and for families in no
+ * group. A group with no family carrying answers is left out.
+ */
+function groupBlocks(
+  setup: ScanSetupRecord,
+  promptRows: ScanPromptRow[],
+  nums: (ids: string[], single: boolean) => ScanNodeNums
+): { groups: ScanGroupL2[]; byLabel: ScanByLabel | null } {
+  const recOf = new Map(setup.prompts.map((p) => [p.seed.trim(), p] as const));
+  const groups = setup.groups ?? [];
+  const l1 = groups.filter((g) => g.level === 1);
+  const l2 = groups.filter((g) => g.level === 2);
+  const fam = (p: ScanPromptRow): ScanGroupFamily => {
+    const rec = recOf.get(p.text.trim());
+    return {
+      intentId: p.intentId,
+      text: p.text,
+      kind: p.kind,
+      label: rec?.label?.trim() || null,
+      pair: rec?.pair ? { situation: rec.pair.situation, question: rec.pair.question } : null,
+      ...nums([p.intentId], true),
+    };
+  };
+  const groupOf = (p: ScanPromptRow): string | null => {
+    const g = recOf.get(p.text.trim())?.group ?? null;
+    return g && l1.some((x) => x.id === g) ? g : null;
+  };
+  const famsOf = new Map<string | null, ScanPromptRow[]>();
+  for (const p of promptRows) famsOf.set(groupOf(p), [...(famsOf.get(groupOf(p)) ?? []), p]);
+  const l1Node = (g: ScanSetupGroup): ScanGroupL1 | null => {
+    const ps = famsOf.get(g.id) ?? [];
+    if (ps.length === 0) return null;
+    return { id: g.id, name: g.name, nums: nums(ps.map((p) => p.intentId), false), families: ps.map(fam) };
+  };
+  const tree: ScanGroupL2[] = [];
+  for (const g2 of l2) {
+    const kids = l1.filter((g) => g.parent === g2.id).map(l1Node).filter((x): x is ScanGroupL1 => !!x);
+    if (kids.length === 0) continue;
+    const ids = kids.flatMap((k) => k.families.map((f) => f.intentId));
+    tree.push({ id: g2.id, name: g2.name, nums: nums(ids, false), groups: kids });
+  }
+  const loose = l1.filter((g) => !g.parent || !l2.some((x) => x.id === g.parent)).map(l1Node).filter((x): x is ScanGroupL1 => !!x);
+  const ungrouped = famsOf.get(null) ?? [];
+  if (ungrouped.length > 0) loose.push({ id: null, name: null, nums: null, families: ungrouped.map(fam) });
+  if (loose.length > 0) tree.push({ id: null, name: null, nums: null, groups: loose });
+
+  // The by-label grid: level 1 groups (not the ungrouped bucket) and their labelled families.
+  const realRows = tree.flatMap((t) => t.groups.filter((g) => g.id !== null).map((g) => ({ parent: t.id, parentName: t.name, g })));
+  const labelKey = (l: string) => l.trim().toLowerCase();
+  const labels: string[] = [];
+  const seenLabel = new Map<string, number>();
+  const groupsPerLabel = new Map<string, Set<string>>();
+  for (const r of realRows)
+    for (const f of r.g.families) {
+      if (!f.label) continue;
+      const k = labelKey(f.label);
+      if (!seenLabel.has(k)) {
+        seenLabel.set(k, labels.length);
+        labels.push(f.label);
+      }
+      groupsPerLabel.set(k, (groupsPerLabel.get(k) ?? new Set()).add(r.g.id!));
+    }
+  const shared = [...groupsPerLabel.values()].some((s) => s.size >= 2);
+  if (!shared) return { groups: tree, byLabel: null };
+  const cellFor = (fams: ScanGroupFamily[], label: string): ScanLabelCell | null => {
+    const hit = fams.filter((f) => f.label && labelKey(f.label) === labelKey(label));
+    if (hit.length === 0) return null;
+    if (hit.length === 1) return { you: hit[0].you, share: hit[0].share };
+    const n = nums(hit.map((f) => f.intentId), false);
+    return { you: n.you, share: n.share };
+  };
+  const rows: ScanLabelRow[] = [];
+  for (const t of tree) {
+    const mine = realRows.filter((r) => r.parent === t.id);
+    if (mine.length === 0) continue;
+    for (const r of mine) rows.push({ kind: "group", id: r.g.id, name: r.g.name!, parent: t.id, cells: labels.map((l) => cellFor(r.g.families, l)) });
+    if (t.id !== null) {
+      const fams = mine.flatMap((r) => r.g.families);
+      rows.push({ kind: "pool", id: t.id, name: t.name!, parent: null, cells: labels.map((l) => cellFor(fams, l)) });
+    }
+  }
+  const all = realRows.flatMap((r) => r.g.families);
+  rows.push({ kind: "all", id: null, name: "All", parent: null, cells: labels.map((l) => cellFor(all, l)) });
+  return { groups: tree, byLabel: { labels, rows } };
 }
 
 /** The view through the cache: own reads (pieces, searches), entered and checked site owners, the setup record

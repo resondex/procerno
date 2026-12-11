@@ -304,6 +304,75 @@ same("kind rule: undecided goes to the model", kind.kindByRule("Tell me about th
 same("profile request, no category = the brand alone", suggest.brandProfileUserContent("Brand T", null), "Brand T");
 ok("profile request with category names it", suggest.brandProfileUserContent("Brand T", "test widgets").includes("test widgets"));
 
+/* ---------------- 10: situations with several questions, groups and labels (2026-12-11) ---------------- */
+{
+  const ctxCell = { stage: "scan_context", angle: "generic" };
+  ok("scan_context has a structure of five properties", ss.stageStructure(ctxCell, "B")?.properties.length === 5);
+  ok("scan_context structure names no brand", !JSON.stringify(ss.stageStructure(ctxCell, "Zzbrand")).includes("Zzbrand"));
+  const seed = "I'm the operations lead at a mid-size maker. Costs rose this year and we don't know why.";
+  ok("a situation reworded as a question fails the string reading", ss.structureStringFail(ctxCell, "I run operations at a mid-size maker - why did our costs rise?", seed)?.property === 4);
+  ok("a faithful situation rewording passes the string reading", ss.structureStringFail(ctxCell, "I lead operations at a mid-size maker, and our costs went up this year for reasons we can't pin down.", seed) === null);
+  ok("scan_context keep note", typeof inst.STAGE_KEEP.scan_context === "string" && inst.STAGE_KEEP.scan_context.length > 0);
+  ok("existing Scan readings unchanged by the new stage", ss.structureStringFail({ stage: "scan_find", angle: "generic" }, "Where can I find research?", "Where can I find research?") === null);
+  ok("scan_context is blind and never a tracker stage", bc.BLIND_STAGES.has("scan_context"));
+}
+{
+  const sc = await import(ROOT + "/src/lib/engine/scan_create.ts");
+  const sw = (n: number) => Array.from({ length: n }, (_, i) => ({ text: `We are a small team, take ${i + 2}.` }));
+  const pair = (over: any = {}) => ({ group: "Role A", situation: "We are a small team.", situationWordings: sw(9), questions: [{ label: "Sources", text: "Where can I find research on it?", kind: "scan_find" }, { label: "Pick", text: "Which vendor should we pick?", kind: "scan_choice" }], ...over });
+  const fams = sc.expandScanPairs([pair({ situationWordings: [...sw(8), { text: "  we are a SMALL team.  " }] })]);
+  same("one family per question", fams.length, 2);
+  same("seed = situation + one space + question", fams.map((f: any) => f.seed), ["We are a small team. Where can I find research on it?", "We are a small team. Which vendor should we pick?"]);
+  ok("a wording equal to the situation (case-blind) is dropped once, for every question alike", fams.every((f: any) => f.wordings.length === 8));
+  ok("questions verbatim on every wording", fams.every((f: any) => f.wordings.every((w: any) => w.text.endsWith(` ${f.pair.question}`))));
+  same("identical situation order across a pair's questions", fams[0].wordings.map((w: any) => w.text.replace(/ Where can I find research on it\?$/, "")), fams[1].wordings.map((w: any) => w.text.replace(/ Which vendor should we pick\?$/, "")));
+  same("kinds come from each question", fams.map((f: any) => f.kind), ["scan_find", "scan_choice"]);
+  ok("labels and group carried", fams[0].label === "Sources" && fams[0].group === "Role A" && fams[0].pair.id === "p1");
+  const refuse = (label: string, f: () => unknown) => {
+    let msg = "";
+    try { f(); } catch (e) { msg = e instanceof sc.ScanInputError ? "refused" : `other: ${String(e)}`; }
+    ok(`refused: ${label}`, msg === "refused", msg);
+  };
+  refuse("no group name", () => sc.expandScanPairs([pair({ group: " " })]));
+  refuse("a situation that asks", () => sc.expandScanPairs([pair({ situation: "Are we a small team?" })]));
+  refuse("more than nine situation wordings", () => sc.expandScanPairs([pair({ situationWordings: sw(10) })]));
+  refuse("no questions", () => sc.expandScanPairs([pair({ questions: [] })]));
+  refuse("seven questions", () => sc.expandScanPairs([pair({ questions: Array.from({ length: 7 }, (_, i) => ({ label: `L${i}`, text: `Which vendor ${i}?`, kind: "scan_choice" })) })]));
+  refuse("a repeated label", () => sc.expandScanPairs([pair({ questions: [{ label: "A", text: "Which one?", kind: "scan_choice" }, { label: " a ", text: "Which two?", kind: "scan_choice" }] })]));
+  refuse("a missing label", () => sc.expandScanPairs([pair({ questions: [{ label: "", text: "Which one?", kind: "scan_choice" }] })]));
+  refuse("a short term after a situation", () => sc.expandScanPairs([pair({ questions: [{ label: "T", text: "widgets", kind: "scan_term" }] })]));
+  const loose = (seed: string, extra: any = {}) => ({ seed, kind: "scan_find", origin: "customer", wordings: [], ...extra });
+  refuse("a missing larger group", () => sc.planScan({ prompts: [loose("Where can I find x?", { group: "G" })], groups: [{ name: "G", parent: "Nope" }], level2: [] }));
+  refuse("two groups of one name", () => sc.planScan({ prompts: [], pairs: [pair()], groups: [{ name: "G" }, { name: "g" }] }));
+  refuse("two larger groups of one name", () => sc.planScan({ prompts: [], pairs: [pair()], level2: [{ name: "F" }, { name: "F " }] }));
+  refuse("a paired family colliding with a loose one", () => sc.planScan({ prompts: [loose("We are a small team. Which vendor should we pick?")], pairs: [pair()] }));
+  refuse("a label twice in one group", () => sc.planScan({ prompts: [loose("Where can I find y?", { group: "Role A", label: "pick" })], pairs: [pair()] }));
+  refuse("more than 80 families", () => sc.planScan({ prompts: Array.from({ length: 79 }, (_, i) => loose(`Where can I find item ${i}?`)), pairs: [pair()] }));
+  const plan = sc.planScan({ prompts: [loose("Where can I find y?", { group: "role a", label: "Other" }), loose("Where can I find z?")], pairs: [pair()], groups: [{ name: "Role A", parent: "Fn" }, { name: "Unused" }], level2: [{ name: "Fn" }, { name: "Empty" }] });
+  same("groups resolved case-blind; empty groups left out", plan.groups, [{ id: "l2_1", name: "Fn", level: 2, parent: null }, { id: "l1_1", name: "Role A", level: 1, parent: "l2_1" }]);
+  const rec = sc.scanSetupRecord(plan.prompts, plan.groups);
+  ok("version 2 record: group ids, labels and pairs", rec.version === 2 && rec.prompts[0].group === "l1_1" && rec.prompts[1].group === null && rec.prompts[2].pair?.situation === "We are a small team." && rec.prompts[2].label === "Sources");
+  ok("pair joined text never taken from the client: the joined seed is built server-side", rec.prompts[2].seed === "We are a small team. Where can I find research on it?");
+  // Version 1 stays byte-identical when nothing is grouped, labelled or paired.
+  const flat = sc.cleanScanPrompts([{ seed: "Where can I find x?", kind: "scan_find", origin: "customer", wordings: [{ text: "Where is x?" }] }, { seed: "x trends", kind: "scan_term", origin: "engine" }]);
+  same("a flat record is version 1, as before", JSON.stringify(sc.scanSetupRecord(flat)), JSON.stringify({ kind: "scan", version: 1, prompts: [{ seed: "Where can I find x?", kind: "scan_find", kindSuggested: null, origin: "customer", repeats: null, wordings: [{ text: "Where is x?" }] }, { seed: "x trends", kind: "scan_term", kindSuggested: null, origin: "engine", repeats: 5, wordings: [] }] }));
+  same("blank group and label inputs keep version 1", sc.scanSetupRecord(flat.map((p: any) => ({ ...p, group: " ", label: "" }))).version, 1);
+  // createScan on the fresh store: a paired Scan's intents and prompts.
+  const made = await sc.createScan({ name: "Paired", brand: "Brand P", category: "test widgets", competitors: [], userId: null, engines: ["claude-sonnet-5"], searchCap: null, prompts: [], pairs: [pair()], assets: [], ownSites: [], dictionary: sc.bareDictionary });
+  const its = await store.listIntents(made.id);
+  const ps = await store.listPrompts(made.id);
+  same("paired create: two intents of the question kinds", its.map((i: any) => [i.stage, i.text]), [["scan_find", "We are a small team. Where can I find research on it?"], ["scan_choice", "We are a small team. Which vendor should we pick?"]]);
+  same("paired create: ten prompts per family", its.map((i: any) => ps.filter((p: any) => p.intent_id === i.id).length), [10, 10]);
+  ok("paired create: record version 2", JSON.parse((await store.getSetupDecision(made.id))!).version === 2);
+  let badCreate = "";
+  try {
+    await sc.createScan({ name: "Bad", brand: "Brand Q", category: "test widgets", competitors: [], userId: null, engines: ["claude-sonnet-5"], searchCap: null, prompts: [], pairs: [pair({ group: "" })], assets: [], ownSites: [], dictionary: sc.bareDictionary });
+  } catch (e) {
+    badCreate = e instanceof sc.ScanInputError ? "refused" : String(e);
+  }
+  ok("a refused create writes no project", badCreate === "refused" && !(await store.listProjects()).some((p: any) => p.brand === "Brand Q"), badCreate);
+}
+
 fs.rmSync(tmp, { recursive: true, force: true });
 if (failures.length) {
   console.log(`FAIL ${failures.length} of ${checks} checks:`);

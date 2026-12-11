@@ -4,7 +4,7 @@ import { useEffect, useState, type ReactNode } from "react";
 import Link from "next/link";
 import { BodiesProvider, ExamplesHost, useShowExamples } from "./analysis_panel";
 import { T } from "./type_scale";
-import type { ScanNum, ScanResultsView } from "@/lib/engine/scan_results";
+import type { ScanGroupFamily, ScanNodeNums, ScanNum, ScanResultsView } from "@/lib/engine/scan_results";
 
 /**
  * The Scan results page (2026-12-07, SCAN spec section 8): one page - headline, named, picked (only with "asks what
@@ -166,6 +166,8 @@ function Results({ view }: { view: ScanResultsView }) {
           <span className={T.sec}>of answers name one of your pieces</span>
         </div>
       </section>
+
+      {view.groups && <ByGroup view={view} />}
 
       <Card label="Who is named">
         <table className="w-full">
@@ -497,5 +499,133 @@ function Results({ view }: { view: ScanResultsView }) {
         </Card>
       )}
     </>
+  );
+}
+
+/** The "By group" section (2026-12-11): the by-label grid first, then larger group > group > prompt, each row with the
+ * numbers a prompt row carries. A group's numbers pool its prompts' answers. */
+function ByGroup({ view }: { view: ScanResultsView }) {
+  const b = view.brand;
+  const anyPick = view.groups!.some((t) => t.groups.some((g) => g.families.some((f) => f.share)));
+  const anyCite = view.groups!.some((t) => t.groups.some((g) => g.families.some((f) => f.cited)));
+  const nodeCells = (v: ScanNodeNums, title: string) => (
+    <>
+      <td className={td}>
+        <Num v={v.you} title={`Answers naming ${b}: ${title}`} />
+      </td>
+      {anyPick && <td className={td}>{v.share ? <Num v={v.share} title={`Picks of ${b}: ${title}`} /> : <span className="text-ink-3">-</span>}</td>}
+      {anyCite && <td className={td}>{v.cited ? <Num v={v.cited} title={`Answers citing your sites: ${title}`} /> : <span className="text-ink-3">-</span>}</td>}
+      <td className={td}>
+        {v.others.length === 0 ? (
+          <span className="text-ink-3">none</span>
+        ) : (
+          v.others.map((o) => (
+            <div key={o.key} className={T.cap}>
+              {o.name} <Num v={o.num} title={`Answers naming ${o.name}: ${title}`} />
+            </div>
+          ))
+        )}
+      </td>
+    </>
+  );
+  const head = (
+    <thead>
+      <tr>
+        <th className={th}>Group or prompt</th>
+        <th className={th}>Names {b}</th>
+        {anyPick && <th className={th}>Your share of picks</th>}
+        {anyCite && <th className={th}>Cites your sites</th>}
+        <th className={th}>Others named most</th>
+      </tr>
+    </thead>
+  );
+  const famRow = (f: ScanGroupFamily, indent: string) => (
+    <tr key={f.intentId} className="border-t border-line">
+      <td className={`${td} ${indent}`}>
+        <div className="text-ink">{f.label ?? f.text}</div>
+        <div className={`${T.cap} text-ink-3`}>
+          {f.label ? `${f.pair ? f.pair.question : f.text} · ` : ""}
+          {KIND_LABEL[f.kind]}
+        </div>
+      </td>
+      {nodeCells(f, f.label ?? f.text)}
+    </tr>
+  );
+  const grid = view.byLabel;
+  return (
+    <Card label="By group">
+      {grid && (
+        <>
+          <p className={`${T.cap} text-ink-3`}>
+            Questions with the same label, side by side. Each cell: how often {b} is named{grid.rows.some((r) => r.cells.some((c) => c?.share)) ? ", and your share of picks where the question asks what to get" : ""}. A larger group&apos;s row and the All row pool their groups&apos; answers.
+          </p>
+          <div className="overflow-x-auto">
+            <table className="w-full">
+              <thead>
+                <tr>
+                  <th className={th}>Group</th>
+                  {grid.labels.map((l) => (
+                    <th key={l} className={th}>
+                      {l}
+                    </th>
+                  ))}
+                </tr>
+              </thead>
+              <tbody>
+                {grid.rows.map((r, i) => (
+                  <tr key={`${r.kind}:${r.id ?? i}`} className={`border-t border-line ${r.kind !== "group" ? "font-semibold" : ""}`}>
+                    <td className={`${td} ${r.kind === "group" && r.parent ? "pl-4" : ""}`}>{r.kind === "pool" ? `${r.name}, all` : r.name}</td>
+                    {r.cells.map((c, k) => (
+                      <td key={k} className={td}>
+                        {!c ? (
+                          <span className="text-ink-3">-</span>
+                        ) : (
+                          <>
+                            <Num v={c.you} title={`Answers naming ${b}: ${r.name}, ${grid.labels[k]}`} />
+                            {c.share && (
+                              <div className={`${T.cap} text-ink-3`}>
+                                picks <Num v={c.share} title={`Picks of ${b}: ${r.name}, ${grid.labels[k]}`} />
+                              </div>
+                            )}
+                          </>
+                        )}
+                      </td>
+                    ))}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </>
+      )}
+      <p className={`${T.cap} text-ink-3`}>Each row across every assistant. A group&apos;s numbers pool the answers of its prompts.</p>
+      {view.groups!.map((t, ti) => (
+        <details key={t.id ?? `none${ti}`} open>
+          <summary className={`${T.title} cursor-pointer`}>{t.name ?? "Not part of a larger group"}</summary>
+          <div className="overflow-x-auto">
+            <table className="w-full">
+              {head}
+              <tbody>
+                {t.nums && (
+                  <tr className="border-t border-line font-semibold">
+                    <td className={td}>{t.name}, all</td>
+                    {nodeCells(t.nums, t.name ?? "")}
+                  </tr>
+                )}
+                {t.groups.map((g, gi) => [
+                  <tr key={`g${g.id ?? `none${gi}`}`} className="border-t border-line">
+                    <td className={`${td} font-medium`} colSpan={g.nums ? 1 : 2 + (anyPick ? 1 : 0) + (anyCite ? 1 : 0) + 1}>
+                      {g.name ?? "In no group"}
+                    </td>
+                    {g.nums && nodeCells(g.nums, g.name ?? "")}
+                  </tr>,
+                  ...g.families.map((f) => famRow(f, "pl-5")),
+                ])}
+              </tbody>
+            </table>
+          </div>
+        </details>
+      ))}
+    </Card>
   );
 }

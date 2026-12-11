@@ -8,7 +8,7 @@
  * Scope: the question types (required), and optionally a buying situation (a string, or null for questions asked of
  * no particular buyer), a worry (null = questions carrying no worry), the rival or class brand the question names,
  * the price line asked about, the assistants (engine ids), an AI company, a tier (free / paid), a mode (search /
- * instinct), one question (its cell: the intent id), and a slice of the answers (`when`, slices.ts - read on the
+ * instinct), one question (its cell: the intent id), a set of questions pooled (their intent ids), and a slice of the answers (`when`, slices.ts - read on the
  * server only).
  *
  * Ruling 7: the scope "what to buy, all buyers" is the buyer cards' types only (discovery + use case). What's
@@ -37,6 +37,9 @@ export interface Scope {
   mode?: string;
   /** One question: its cell (the intent id) - a seed and its rewordings. */
   intent?: string;
+  /** A set of questions pooled (2026-12-11, Scan groups): their cells' intent ids. Keyed sorted, so the order a
+   * caller lists them in never changes the id. */
+  intents?: readonly string[];
   /** A slice of the scope's answers (slices.ts): "the answers that pick you", "the answers that say leave". */
   when?: string;
 }
@@ -64,6 +67,7 @@ export function scopeKey(s: Scope): string {
   if (s.tier !== undefined) parts.push(`k=${s.tier}`);
   if (s.mode !== undefined) parts.push(`m=${s.mode}`);
   if (s.intent !== undefined) parts.push(`i=${s.intent}`);
+  if (s.intents !== undefined) parts.push(`q=${[...s.intents].sort().join("+")}`);
   if (s.when !== undefined) parts.push(`h=${s.when}`);
   return parts.join("|");
 }
@@ -88,5 +92,6 @@ export function inScopeBase(f: AnswerFact, s: Scope, targetName: string): boolea
   if (s.tier !== undefined && f.engine.tier !== s.tier) return false;
   if (s.mode !== undefined && f.engine.mode !== s.mode) return false;
   if (s.intent !== undefined && f.intentId !== s.intent) return false;
+  if (s.intents !== undefined && !s.intents.includes(f.intentId)) return false;
   return true;
 }

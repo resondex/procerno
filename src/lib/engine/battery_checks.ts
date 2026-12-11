@@ -394,6 +394,8 @@ export const BLIND_STAGES = new Set([
   "criteria", "feature_screening", "use_case", "social_validation", "premium_worth",
   // Scan (2026-12-07, SCAN spec section 2): no Scan prompt names the customer's brand or a rival.
   "scan_choice", "scan_find", "scan_term",
+  // A Scan situation (2026-12-11): reworded only, never asked alone; it names no brand either.
+  "scan_context",
 ]);
 
 /** Short brand forms that are ordinary English words - never matched blind

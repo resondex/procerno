@@ -251,6 +251,156 @@ const heldOutcome = await runner.codeCollectedChunk(run4.id, "collected", p3b, D
 if (held === undefined) delete process.env.RUN_COLLECT_ONLY;
 ok("the coding hold holds names-only rows too", heldOutcome === "coding_blocked" && (await store.listAnswerCodes(run4.id, p3b.codes_source!)).length === 0, String(heldOutcome));
 
+/* ---------------- groups, labels and paired prompts (2026-12-11) ---------------- */
+// The flat Scan above carries no groups: a version 1 record, and the view adds no group fields.
+const rec1 = JSON.parse((await store.getSetupDecision(project.id)) ?? "null");
+ok("a flat Scan's record stays version 1", rec1?.version === 1 && !("groups" in rec1) && rec1.prompts.every((p: any) => !("group" in p) && !("label" in p) && !("pair" in p)), JSON.stringify(rec1?.version));
+ok("a version 1 record parses unchanged", JSON.stringify(sr.parseScanSetup(JSON.stringify(rec1))) === JSON.stringify(rec1));
+ok("a flat Scan's view has no group fields", !("groups" in view) && !("byLabel" in view) && view.version === "sr3");
+// A hand-written version 1 record (as stored before 2026-12-11) still renders: origin read, no groups.
+await store.setSetupDecision(noChoice.id, JSON.stringify({ kind: "scan", version: 1, prompts: [{ seed: "widget trends", kind: "scan_term", origin: "engine", repeats: 5, wordings: [] }] }));
+const v1view: any = await sr.computeScanResultsCached(run2, (await store.getProject(noChoice.id))!);
+ok("an old version 1 record renders", v1view.origin === "engine" && !("groups" in v1view), v1view.origin);
+
+const sitWordings = (stem: string) => Array.from({ length: 9 }, (_, i) => ({ text: `${stem}, version ${i + 2}.`, asker: null }));
+const QS = (n: number) => [
+  { label: "Sources", text: `Where can I find research on this for team ${n}?`, kind: "scan_find" as const },
+  { label: "Pick", text: `Which widget vendor should we pick for team ${n}?`, kind: "scan_choice" as const },
+];
+const gp = await create.createScan({
+  name: "Acme - grouped", brand: "Acme", category: "widget research", competitors: ["Rival One", "Rival Two"], userId: null, engines: ENGINES, searchCap: 0,
+  prompts: [
+    { seed: "Where can I find widget case studies?", kind: "scan_find", origin: "customer", wordings: wordings("Widget case studies, where"), group: "Role C", label: "Sources" },
+    { seed: "widget trends", kind: "scan_term", origin: "customer", repeats: 5 },
+  ],
+  pairs: [
+    { group: "Role A", situation: "I run operations at a mid-size maker. Costs rose.", situationWordings: sitWordings("I head operations at a mid-size maker and costs went up"), questions: QS(1) },
+    { group: "Role B", situation: "I run finance at a small maker. Margins fell.", situationWordings: sitWordings("I lead finance at a small maker and margins dropped"), questions: QS(2) },
+  ],
+  groups: [{ name: "Role A", parent: "Function X" }, { name: "Role B", parent: "Function X" }],
+  level2: [{ name: "Function X" }],
+  assets: [], ownSites: ["acme.com"], dictionary: create.bareDictionary,
+});
+const gIntents = await store.listIntents(gp.id);
+const gPrompts = await store.listPrompts(gp.id);
+ok("grouped: one intent per family (2 loose + 2 x 2 paired)", gIntents.length === 6, String(gIntents.length));
+const promptsOfIntent = (id: string) => gPrompts.filter((p: any) => p.intent_id === id).map((p: any) => p.text);
+const grec = JSON.parse((await store.getSetupDecision(gp.id))!);
+ok("grouped: version 2 record with three groups and a larger one", grec.version === 2 && grec.groups.length === 4 && grec.groups.filter((g: any) => g.level === 2).length === 1, JSON.stringify(grec.groups));
+for (const pr of grec.prompts.filter((p: any) => p.pair)) {
+  const it = gIntents.find((i: any) => i.text === pr.seed);
+  const texts = promptsOfIntent(it?.id);
+  ok(`paired family ${pr.label}: ten prompts, each a situation + the question verbatim`, texts.length === 10 && texts.every((t: string) => t.endsWith(` ${pr.pair.question}`)), JSON.stringify(texts.slice(0, 2)));
+  ok(`paired family ${pr.label}: its seed is the situation and the question joined`, pr.seed === `${pr.pair.situation} ${pr.pair.question}`);
+  const sits = texts.map((t: string) => t.slice(0, t.length - pr.pair.question.length - 1));
+  ok(`paired family ${pr.label}: the situations, in order`, JSON.stringify(sits) === JSON.stringify([pr.pair.situation, ...pr.pair.situationWordings]));
+}
+const pairIds = [...new Set(grec.prompts.filter((p: any) => p.pair).map((p: any) => p.pair.id))];
+for (const id of pairIds) {
+  const fams = grec.prompts.filter((p: any) => p.pair?.id === id);
+  const lists = fams.map((pr: any) => promptsOfIntent(gIntents.find((i: any) => i.text === pr.seed)?.id).map((t: string) => t.slice(0, t.length - pr.pair.question.length - 1)));
+  ok(`pair ${id}: every question asked on the identical ten situations`, lists.every((l: string[]) => JSON.stringify(l) === JSON.stringify(lists[0])) && lists.length === 2);
+}
+const gRun = await store.createRun({ projectId: gp.id, model: ENGINES[0], models: ENGINES, repeats: 1, searchCap: 0 });
+const gStage = new Map(gIntents.map((i: any) => [i.id, i.stage]));
+let gn = 0;
+for (const p of gPrompts) {
+  for (let r = 0; r < (p.repeats ?? 1); r++)
+    for (const model of ENGINES) {
+      gn++;
+      const search = model !== "gemini-3.6-flash";
+      const text = `${gn % 3 === 0 ? "Acme leads. " : ""}Rival One is known.${gn % 4 === 0 ? " Rival Two too." : ""}`;
+      await store.insertResponse({ runId: gRun.id, promptId: p.id, repeatIdx: r, model, citations: search ? [gn % 5 === 0 ? "https://acme.com/x" : "https://example.org/y"] : null, text, mentions: [], coding: null });
+    }
+}
+const gMeta = await store.listResponseMeta(gRun.id);
+const gPromptStage = new Map(gPrompts.map((p: any) => [p.id, gStage.get(p.intent_id)]));
+const gTexts = new Map((await store.getResponseTexts(gMeta.map((m: any) => m.id))).map((t: any) => [t.id, t.text]));
+for (const m of gMeta) await store.writeResponseDiscovery(m.id, { brands: ["Acme", "Rival One", "Rival Two"].filter((b) => (gTexts.get(m.id) as string).includes(b)) });
+const gRows: any[] = [];
+for (const m of await store.listResponseMeta(gRun.id)) {
+  const nr = no.namesOnlyRow(m, { source: SOURCE, run_id: gRun.id, project_id: gp.id });
+  if (gPromptStage.get(m.prompt_id) !== "scan_choice") gRows.push(nr);
+  else {
+    const pick = (gTexts.get(m.id) as string).includes("Acme") ? "Acme" : "Rival One";
+    gRows.push({ ...nr, contract: "test", schema: "choice", outcome: "pick", top_pick: pick, reasons: [], uncoded: null, quote: "", clarification_requested: false, includes_prices: false, includes_specs: false, mentions: nr.mentions.map((x: any) => ({ ...x, framing: x.brand === pick ? "recommended" : "mentioned" })) });
+  }
+}
+await store.upsertAnswerCodes(gRows);
+await store.setCodesSource(gp.id, SOURCE);
+const gFresh = (await store.getProject(gp.id))!;
+const gv: any = await sr.computeScanResultsCached(gRun, gFresh);
+ok("grouped view has groups and a by-label grid", Array.isArray(gv.groups) && !!gv.byLabel, Object.keys(gv).join(","));
+const gData = await vd.loadViewData(gRun, gFresh, { ownReads: true, siteOwners: true, setupDecision: true, judge: true });
+const gBook = fact.factBook(af.buildAnswerFacts(gData!));
+const gNums: { path: string; num: any }[] = [];
+const walk2 = (v: any, p: string) => {
+  if (v && typeof v === "object") {
+    if (typeof v.fact === "string" && "k" in v && "n" in v) gNums.push({ path: p, num: v });
+    for (const [k, x] of Object.entries(v)) if (k !== "refs") walk2(x, `${p}.${k}`);
+  }
+};
+walk2({ groups: gv.groups, byLabel: gv.byLabel }, "gv");
+ok("the group blocks carry numbers", gNums.length > 40, String(gNums.length));
+for (const { path: p, num } of gNums) {
+  const { measure, subject, scope } = st.parseFactId(num.fact);
+  const f = gBook.fact(measure, subject, scope);
+  ok(`${p} recomputes from its id`, f.k === num.k && f.n === num.n, `${num.fact}: ${f.k}/${f.n} vs ${num.k}/${num.n}`);
+  ok(`${p} prints its fact (floor applied)`, num.text === (f.n >= mb.FLOORS.minAnswers ? f.text : null));
+  const hits = new Set(gBook.answers(measure, subject, scope).hit.map((h: any) => h.responseId));
+  ok(`${p} examples are hits`, num.refs.every((r: any) => hits.has(r.responseId)));
+}
+// Pooling: a group's numbers are its families' answers pooled (k and n add up), never an average.
+const additive = ["answers", "you", "cited", "share", "picked"];
+const sumOf = (fams: any[], key: string, part: "k" | "n") => fams.reduce((s, f) => s + (f[key]?.[part] ?? 0), 0);
+const checkPool = (label: string, node: any, fams: any[]) => {
+  for (const key of additive) {
+    if (!node[key]) continue;
+    const users = fams.filter((f) => f[key]);
+    ok(`${label}: ${key} pools its families`, node[key].k === sumOf(users, key, "k") && node[key].n === sumOf(users, key, "n"), `${node[key].k}/${node[key].n} vs ${sumOf(users, key, "k")}/${sumOf(users, key, "n")}`);
+  }
+};
+const fx = gv.groups.find((t: any) => t.name === "Function X");
+ok("Function X holds Role A and Role B", fx && fx.groups.map((g: any) => g.name).join("|") === "Role A|Role B");
+for (const t of gv.groups) {
+  for (const g of t.groups) if (g.nums) checkPool(`group ${g.name}`, g.nums, g.families);
+  if (t.nums) checkPool(`larger group ${t.name}`, t.nums, t.groups.flatMap((g: any) => g.families));
+}
+const bucket = gv.groups.find((t: any) => t.id === null);
+ok("the bucket: Role C (no larger group) and the ungrouped term, no numbers on the buckets", bucket && bucket.nums === null && bucket.groups.some((g: any) => g.name === "Role C") && bucket.groups.some((g: any) => g.id === null && g.nums === null && g.families[0].kind === "scan_term"));
+const flatById = new Map(gv.named.prompts.map((p: any) => [p.intentId, p]));
+const allFams = gv.groups.flatMap((t: any) => t.groups.flatMap((g: any) => g.families));
+ok("every family appears once in the tree", allFams.length === gv.named.prompts.length && new Set(allFams.map((f: any) => f.intentId)).size === allFams.length);
+ok("a family's numbers are its flat row's own facts", allFams.every((f: any) => f.you.fact === (flatById.get(f.intentId) as any).you.fact && f.answers.fact === (flatById.get(f.intentId) as any).answers.fact));
+ok("a pick family carries share and picked; a find family none", allFams.every((f: any) => (f.kind === "scan_choice") === !!f.share && (f.kind === "scan_choice") === !!f.picked));
+ok("paired families carry their label and question", allFams.filter((f: any) => f.pair).every((f: any) => f.label && f.text.endsWith(f.pair.question)));
+// The by-label grid.
+const grid = gv.byLabel;
+ok("labels in first-written order", JSON.stringify(grid.labels) === JSON.stringify(["Sources", "Pick"]), JSON.stringify(grid.labels));
+ok("rows: Role A, Role B, Function X pooled, Role C, All", grid.rows.map((r: any) => `${r.kind}:${r.name}`).join("|") === "group:Role A|group:Role B|pool:Function X|group:Role C|all:All", grid.rows.map((r: any) => `${r.kind}:${r.name}`).join("|"));
+const roleC = grid.rows.find((r: any) => r.name === "Role C");
+ok("Role C has Sources and no Pick", !!roleC.cells[0] && roleC.cells[1] === null);
+const famsWith = (label: string, groups: string[]) => allFams.filter((f: any) => f.label === label && groups.some((g) => gv.groups.some((t: any) => t.groups.some((x: any) => x.name === g && x.families.includes(f)))));
+const allRow = grid.rows.find((r: any) => r.kind === "all");
+const poolRow = grid.rows.find((r: any) => r.kind === "pool");
+const chk = (label: string, cell: any, fams: any[]) => {
+  ok(`${label}: you pools`, cell.you.k === sumOf(fams, "you", "k") && cell.you.n === sumOf(fams, "you", "n"));
+  if (cell.share) ok(`${label}: share pools`, cell.share.k === sumOf(fams, "share", "k") && cell.share.n === sumOf(fams, "share", "n"));
+};
+chk("All, Sources", allRow.cells[0], famsWith("Sources", ["Role A", "Role B", "Role C"]));
+chk("All, Pick", allRow.cells[1], famsWith("Pick", ["Role A", "Role B", "Role C"]));
+chk("Function X, Sources", poolRow.cells[0], famsWith("Sources", ["Role A", "Role B"]));
+ok("a pick column carries share", !!allRow.cells[1].share && allRow.cells[0].share === null);
+ok("the grid's group cell is the family's own fact", grid.rows[0].cells[0].you.fact === famsWith("Sources", ["Role A"])[0].you.fact);
+ok("a pooled scope names its intents, sorted", /\|q=[^|]+\+/.test(allRow.cells[0].you.fact), allRow.cells[0].you.fact);
+let refusedQ = false;
+try {
+  sr.scanNum(gBook, "named", "you", { types: ["scan_find"], intents: [gIntents[0].id], engines: [ENGINES[0]] });
+} catch {
+  refusedQ = true;
+}
+ok("one assistant on a one-question pool is refused", refusedQ);
+
 fs.rmSync(tmp, { recursive: true, force: true });
 if (failures.length > 0) {
   console.log(`FAIL scan results: ${failures.length} of ${checks} checks`);

@@ -5,12 +5,19 @@ import { getPlanFor, PLAN_TRACKER_LIMITS, requireMember } from "@/lib/auth";
 import { ownsSetup, tagCosts } from "@/lib/cost_log";
 import { currentEngineIds, ENGINES, getEngine } from "@/lib/engine/providers";
 import { seedDictionary } from "@/lib/engine/suggest";
-import { createScan, SCAN_TERM_REPEATS_MAX, SCAN_WORDINGS } from "@/lib/engine/scan_create";
+import { createScan, ScanInputError, SCAN_FAMILIES_MAX, SCAN_PAIR_QUESTIONS_MAX, SCAN_TERM_REPEATS_MAX, SCAN_WORDINGS } from "@/lib/engine/scan_create";
 import { claimWriteLease, releaseWriteLease } from "../projects/instrument_write";
 
 export const maxDuration = 120;
 
 const Kind = z.enum(["scan_choice", "scan_find", "scan_term"]);
+const Wording = z.object({
+  text: z.string().trim().min(1).max(2000),
+  asker: z.string().trim().max(120).nullable().optional(),
+  engineText: z.string().trim().max(2000).optional(),
+  edited: z.boolean().optional(),
+});
+const GroupName = z.string().trim().min(1).max(80);
 const Body = z.object({
   setupId: z.string().uuid().optional(),
   name: z.string().trim().min(1).max(120).optional(),
@@ -29,21 +36,39 @@ const Body = z.object({
         kindSuggested: Kind.nullable().optional(),
         origin: z.enum(["engine", "customer"]),
         repeats: z.number().int().min(1).max(SCAN_TERM_REPEATS_MAX).nullable().optional(),
-        wordings: z
-          .array(
-            z.object({
-              text: z.string().trim().min(1).max(2000),
-              asker: z.string().trim().max(120).nullable().optional(),
-              engineText: z.string().trim().max(2000).optional(),
-              edited: z.boolean().optional(),
-            })
-          )
-          .max(SCAN_WORDINGS - 1)
-          .optional(),
+        wordings: z.array(Wording).max(SCAN_WORDINGS - 1).optional(),
+        group: GroupName.nullable().optional(),
+        label: z.string().trim().max(60).nullable().optional(),
       })
     )
-    .min(1)
-    .max(40),
+    .max(SCAN_FAMILIES_MAX)
+    .default([]),
+  /** Situations with several questions (2026-12-11). The server joins each question to every situation wording. */
+  pairs: z
+    .array(
+      z.object({
+        group: GroupName,
+        situation: z.string().trim().min(1).max(2000),
+        situationWordings: z.array(Wording).max(SCAN_WORDINGS - 1).default([]),
+        origin: z.enum(["engine", "customer"]).optional(),
+        questions: z
+          .array(
+            z.object({
+              label: z.string().trim().min(1).max(60),
+              text: z.string().trim().min(1).max(2000),
+              kind: z.enum(["scan_choice", "scan_find"]),
+              kindSuggested: Kind.nullable().optional(),
+            })
+          )
+          .min(1)
+          .max(SCAN_PAIR_QUESTIONS_MAX),
+      })
+    )
+    .max(SCAN_FAMILIES_MAX)
+    .default([]),
+  /** Level 1 groups and the level 2 group each is part of, by name. */
+  groups: z.array(z.object({ name: GroupName, parent: GroupName.nullable().optional() })).max(SCAN_FAMILIES_MAX).default([]),
+  level2: z.array(z.object({ name: GroupName })).max(SCAN_FAMILIES_MAX).default([]),
   assets: z.array(z.object({ name: z.string().trim().min(1).max(160), forms: z.array(z.string().trim().min(1).max(160)).max(20).default([]) })).max(50).default([]),
   ownSites: z.array(z.string().trim().min(1).max(200)).max(50).default([]),
 });
@@ -59,6 +84,7 @@ export async function POST(req: Request) {
   const parsed = Body.safeParse(await req.json().catch(() => null));
   if (!parsed.success) return NextResponse.json({ error: parsed.error.issues[0]?.message ?? "invalid input" }, { status: 400 });
   const data = parsed.data;
+  if (data.prompts.length === 0 && data.pairs.length === 0) return NextResponse.json({ error: "add at least one prompt" }, { status: 400 });
   if (data.prompts.some((p) => p.kind === "scan_term" && (p.wordings?.length ?? 0) > 0))
     return NextResponse.json({ error: "a short term is never reworded" }, { status: 400 });
   const engines = currentEngineIds(data.engines.filter((m) => getEngine(m)));
@@ -90,6 +116,9 @@ export async function POST(req: Request) {
       engines,
       searchCap: data.searchCap,
       prompts: data.prompts,
+      pairs: data.pairs,
+      groups: data.groups,
+      level2: data.level2,
       assets: data.assets,
       ownSites: data.ownSites,
       // The alias call runs inside the create (the own sites need the brand's entry).
@@ -100,6 +129,7 @@ export async function POST(req: Request) {
     tagCosts({ projectId: project.id });
     return NextResponse.json({ project }, { status: 201 });
   } catch (err) {
+    if (err instanceof ScanInputError) return NextResponse.json({ error: err.message }, { status: 400 });
     console.error("scan create failed:", err);
     return NextResponse.json({ error: "the Scan could not be saved - try again" }, { status: 500 });
   } finally {

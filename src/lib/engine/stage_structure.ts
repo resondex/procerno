@@ -286,6 +286,17 @@ export function stageStructure(cell: StructureCell, brand: string): { shape: str
         "Names no brand.",
         "Keeps whatever the seed states about who is asking and their situation, compressed or implied is fine, and adds no detail about the asker the seed lacks.",
       ] };
+    // A Scan situation (2026-12-11): the statement several questions follow. Reworded only - never an intent, never
+    // asked on its own. Contradiction form throughout (the ss3 lesson): a paraphrase may compress or imply; it fails
+    // only when it changes, drops entirely or adds.
+    case "scan_context":
+      return { shape: "situation", properties: [
+        "Keeps who is speaking, as the seed states it - their role, and the kind and size of their organization - in any words, compressed or implied is fine; it fails only when one of these is changed, dropped entirely, or something about who is speaking is added.",
+        "Keeps every other fact the seed states - what has happened, what is going on, what is unknown or wanted - in any words, compressed or implied is fine; it fails only when a fact is changed or dropped entirely.",
+        "Adds no fact the seed does not state, and names no brand, product or company.",
+        "Is a statement: contains no question and no request; it fails when it asks anything or asks for anything.",
+        "Speaks in the first person (I or we) wherever the seed does.",
+      ] };
     default:
       return null;
   }
@@ -365,6 +376,8 @@ export function structureStringFail(
 ): StructureFail | null {
   const a = cell.angle.trim().toLowerCase();
   if (cell.stage === "scan_find" && seed) return scanFindStringFail(seed, text);
+  // A situation is a statement: a question mark is a question (2026-12-11).
+  if (cell.stage === "scan_context" && text.includes("?")) return { property: 4, reason: "contains a question (string form)", clear: true };
   if (cell.stage === "comparison" && (EITHER_WAY.test(text) || (WHY_EITHER.test(text) && !WHY_PICK_ASK.test(text)))) return { property: 2, reason: "asks for reasons either way, forces no single pick (string form)", clear: true };
   if (cell.stage === "alternatives" && a !== "defensive" && a !== "generic" && a !== "" && CONDITIONAL_MOVE.test(text)) return { property: 2, reason: "the move is conditional (string form)", clear: true };
   if (cell.stage === "pricing" && WORTH_CONSIDERING.test(text)) return { property: 3, reason: "asks whether it is worth considering, forces no verdict (string form)", clear: true };

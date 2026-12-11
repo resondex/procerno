@@ -3,7 +3,7 @@ import { cleanOwnAssets } from "../own_assets";
 import { siteOf } from "./facts/sources";
 import { matchKey } from "../brand_key";
 import type { OwnAsset, Project } from "../types";
-import type { ScanKind, ScanSetupRecord } from "./scan_results";
+import type { ScanKind, ScanSetupGroup, ScanSetupRecord } from "./scan_results";
 
 /**
  * Creating a Scan (2026-12-07, SCAN spec sections 4-5): a project of kind "scan", one intent per prompt family (a
@@ -18,6 +18,10 @@ export const SCAN_TERM_REPEATS = 5;
 export const SCAN_TERM_REPEATS_MAX = 20;
 /** Wordings per question including the original. */
 export const SCAN_WORDINGS = 10;
+/** Prompt families per Scan, paired families included (2026-12-11). */
+export const SCAN_FAMILIES_MAX = 80;
+/** Questions that may follow one situation (2026-12-11). */
+export const SCAN_PAIR_QUESTIONS_MAX = 6;
 
 export interface ScanPromptInput {
   /** The question as first written (or the term as typed). */
@@ -29,7 +33,37 @@ export interface ScanPromptInput {
   wordings?: { text: string; asker?: string | null; engineText?: string; edited?: boolean }[];
   /** A short term's repeat count (default SCAN_TERM_REPEATS); ignored for questions. */
   repeats?: number | null;
+  /** The level 1 group the family belongs to, by name (2026-12-11); null/absent = ungrouped. A name no group lists
+   * makes a group with no larger group above it. */
+  group?: string | null;
+  /** A short label naming what the question asks about; families in different level 1 groups with the same label
+   * line up side by side in the results. */
+  label?: string | null;
+  /** Set by expandScanPairs only - never taken from a client: the situation and question this family joins. */
+  pair?: { id: string; situation: string; question: string; situationWordings: string[] } | null;
 }
+
+/** One situation and the questions that follow it (2026-12-11). The situation is reworded (ten wordings, the
+ * original included); each question is attached VERBATIM to every situation wording, so every question of one
+ * situation is asked on the identical ten situations. Each (situation, question) is one prompt family. */
+export interface ScanPairInput {
+  /** The level 1 group its families go into (required). */
+  group: string;
+  situation: string;
+  /** The situation's other wordings (at most SCAN_WORDINGS - 1). */
+  situationWordings?: { text: string; asker?: string | null; engineText?: string; edited?: boolean }[];
+  questions: { label: string; text: string; kind: "scan_choice" | "scan_find"; kindSuggested?: ScanKind | null }[];
+  origin?: "engine" | "customer";
+}
+
+/** A level 1 group as entered: its name and, optionally, the name of the level 2 group it is part of. */
+export interface ScanGroupInput {
+  name: string;
+  parent?: string | null;
+}
+
+/** A refusal the create route returns as a 400. */
+export class ScanInputError extends Error {}
 
 export interface ScanCreateInput {
   name: string;
@@ -42,6 +76,12 @@ export interface ScanCreateInput {
   /** null = product default, 0 = no cap. */
   searchCap: number | null;
   prompts: ScanPromptInput[];
+  /** Situations with several questions (2026-12-11); absent = none. */
+  pairs?: ScanPairInput[];
+  /** Level 1 groups (2026-12-11); a group a family names but this list lacks is made with no parent. */
+  groups?: ScanGroupInput[];
+  /** Level 2 groups, by name. */
+  level2?: { name: string }[];
   assets: OwnAsset[];
   /** Sites that count as the brand's own (entered on the Sites tab once the Scan exists). */
   ownSites: string[];
@@ -79,10 +119,15 @@ export function cleanScanPrompts(prompts: ScanPromptInput[]): ScanPromptInput[] 
   return out;
 }
 
-export function scanSetupRecord(prompts: ScanPromptInput[]): ScanSetupRecord {
+/** The setup record. Version 1 (byte-identical to before 2026-12-11) when no family carries a group, a label or a
+ * pair; version 2 otherwise, with the group list and each family's group id, label and pair. */
+export function scanSetupRecord(prompts: ScanPromptInput[], groups: ScanSetupGroup[] = []): ScanSetupRecord {
+  const v2 = groups.length > 0 || prompts.some((p) => p.group?.trim() || p.label?.trim() || p.pair);
+  const idOf = new Map(groups.filter((g) => g.level === 1).map((g) => [g.name.toLowerCase(), g.id]));
   return {
     kind: "scan",
-    version: 1,
+    version: v2 ? 2 : 1,
+    ...(v2 ? { groups } : {}),
     prompts: prompts.map((p) => ({
       seed: p.seed,
       kind: p.kind,
@@ -90,13 +135,137 @@ export function scanSetupRecord(prompts: ScanPromptInput[]): ScanSetupRecord {
       origin: p.origin,
       repeats: p.kind === "scan_term" ? p.repeats ?? SCAN_TERM_REPEATS : null,
       wordings: p.wordings ?? [],
+      ...(v2
+        ? {
+            group: p.group ? idOf.get(p.group.trim().toLowerCase()) ?? null : null,
+            label: p.label?.trim() || null,
+            pair: p.pair ?? null,
+          }
+        : {}),
     })),
   };
 }
 
+const ci = (s: string) => s.trim().toLowerCase();
+
+/** A paired situation's families: the situation's wordings cleaned once (trimmed, deduped case-blind against the
+ * original and each other), then every question attached verbatim to the same wordings in the same order. The joined
+ * texts are built here, never taken from a client. Refuses a pair that breaks the rules. */
+export function expandScanPairs(pairs: ScanPairInput[]): ScanPromptInput[] {
+  const out: ScanPromptInput[] = [];
+  pairs.forEach((pr, pi) => {
+    const situation = pr.situation.trim();
+    const group = pr.group?.trim() ?? "";
+    if (!group) throw new ScanInputError("a situation with several questions needs a group name");
+    if (!situation) throw new ScanInputError("a situation with several questions needs its situation");
+    if (situation.includes("?")) throw new ScanInputError(`the situation for "${group}" is a statement - put the questions in the question list`);
+    const given = pr.situationWordings ?? [];
+    if (given.length > SCAN_WORDINGS - 1) throw new ScanInputError(`a situation has at most ${SCAN_WORDINGS - 1} other wordings`);
+    const seen = new Set<string>([ci(situation)]);
+    const sw = given
+      .map((w) => ({ ...w, text: w.text.trim() }))
+      .filter((w) => w.text && !seen.has(ci(w.text)) && (seen.add(ci(w.text)), true));
+    if (pr.questions.length === 0 || pr.questions.length > SCAN_PAIR_QUESTIONS_MAX)
+      throw new ScanInputError(`a situation needs 1 to ${SCAN_PAIR_QUESTIONS_MAX} questions`);
+    const labels = new Set<string>();
+    const texts = new Set<string>();
+    const id = `p${pi + 1}`;
+    for (const q of pr.questions) {
+      const label = q.label.trim();
+      const text = q.text.trim();
+      if (!label) throw new ScanInputError(`every question after the situation in "${group}" needs a label`);
+      if (!text) throw new ScanInputError(`a question after the situation in "${group}" is empty`);
+      if ((q.kind as string) === "scan_term") throw new ScanInputError("a short term cannot follow a situation");
+      if (labels.has(ci(label))) throw new ScanInputError(`two questions in "${group}" share the label "${label}"`);
+      if (texts.has(ci(text))) throw new ScanInputError(`a question repeats in "${group}"`);
+      labels.add(ci(label));
+      texts.add(ci(text));
+      const join = (t: string) => `${t} ${text}`;
+      out.push({
+        seed: join(situation),
+        kind: q.kind,
+        kindSuggested: q.kindSuggested ?? null,
+        origin: pr.origin ?? "customer",
+        wordings: sw.map((w) => ({
+          text: join(w.text),
+          asker: w.asker ?? null,
+          ...(w.edited && w.engineText ? { engineText: join(w.engineText.trim()), edited: true } : {}),
+        })),
+        repeats: null,
+        group,
+        label,
+        pair: { id, situation, question: text, situationWordings: sw.map((w) => w.text) },
+      });
+    }
+  });
+  return out;
+}
+
+/** The families and the group list for a Scan: loose prompts cleaned as before, paired families after them, every
+ * group name resolved. Refuses a duplicate group name in one level, a parent that does not exist, a paired family that
+ * would collide with another family, a label used twice in one level 1 group, and more than SCAN_FAMILIES_MAX
+ * families. Groups that end up holding nothing are left out. */
+export function planScan(input: Pick<ScanCreateInput, "prompts" | "pairs" | "groups" | "level2">): { prompts: ScanPromptInput[]; groups: ScanSetupGroup[] } {
+  const loose = cleanScanPrompts(input.prompts.map((p) => ({ ...p, pair: null })));
+  const paired = expandScanPairs(input.pairs ?? []);
+  const seeds = new Set(loose.map((p) => ci(p.seed)));
+  for (const p of paired) {
+    if (seeds.has(ci(p.seed))) throw new ScanInputError(`"${p.seed}" is asked twice`);
+    seeds.add(ci(p.seed));
+  }
+  const prompts = [...loose, ...paired];
+  if (prompts.length > SCAN_FAMILIES_MAX) throw new ScanInputError(`a Scan holds at most ${SCAN_FAMILIES_MAX} prompts`);
+
+  const l2: { id: string; name: string }[] = [];
+  for (const g of input.level2 ?? []) {
+    const name = g.name.trim();
+    if (!name) throw new ScanInputError("a group needs a name");
+    if (l2.some((x) => ci(x.name) === ci(name))) throw new ScanInputError(`two larger groups are named "${name}"`);
+    l2.push({ id: `l2_${l2.length + 1}`, name });
+  }
+  const l1: { id: string; name: string; parent: string | null }[] = [];
+  for (const g of input.groups ?? []) {
+    const name = g.name.trim();
+    if (!name) throw new ScanInputError("a group needs a name");
+    if (l1.some((x) => ci(x.name) === ci(name))) throw new ScanInputError(`two groups are named "${name}"`);
+    const parentName = g.parent?.trim() || null;
+    const parent = parentName ? l2.find((x) => ci(x.name) === ci(parentName)) : null;
+    if (parentName && !parent) throw new ScanInputError(`"${name}" is part of "${parentName}", which is not in the list of larger groups`);
+    l1.push({ id: `l1_${l1.length + 1}`, name, parent: parent?.id ?? null });
+  }
+  for (const p of prompts) {
+    const name = p.group?.trim();
+    if (!name) continue;
+    if (!l1.some((x) => ci(x.name) === ci(name))) l1.push({ id: `l1_${l1.length + 1}`, name, parent: null });
+  }
+  // A label once per level 1 group.
+  const byGroup = new Map<string, Set<string>>();
+  for (const p of prompts) {
+    const g = p.group?.trim();
+    const label = p.label?.trim();
+    if (!g || !label) continue;
+    const set = byGroup.get(ci(g)) ?? new Set<string>();
+    if (set.has(ci(label))) throw new ScanInputError(`two prompts in "${g}" share the label "${label}"`);
+    set.add(ci(label));
+    byGroup.set(ci(g), set);
+  }
+  const used1 = new Set(prompts.map((p) => p.group?.trim()).filter((g): g is string => !!g).map(ci));
+  const kept1 = l1.filter((g) => used1.has(ci(g.name)));
+  const used2 = new Set(kept1.map((g) => g.parent).filter((x): x is string => !!x));
+  const groups: ScanSetupGroup[] = [
+    ...l2.filter((g) => used2.has(g.id)).map((g) => ({ id: g.id, name: g.name, level: 2 as const, parent: null })),
+    ...kept1.map((g) => ({ id: g.id, name: g.name, level: 1 as const, parent: g.parent })),
+  ];
+  // Families name their group as entered; the record stores its id (scanSetupRecord matches case-blind).
+  return { prompts: prompts.map((p) => (p.group?.trim() ? { ...p, group: p.group.trim() } : { ...p, group: null })), groups };
+}
+
 export async function createScan(input: ScanCreateInput): Promise<Project> {
-  const prompts = cleanScanPrompts(input.prompts);
-  if (prompts.length === 0) throw new Error("a Scan needs at least one prompt");
+  // No groups and no pairs: exactly the prompts and record as before 2026-12-11.
+  const plain = !(input.pairs?.length || input.groups?.length || input.level2?.length || input.prompts.some((p) => p.group?.trim() || p.label?.trim()));
+  const planned = plain ? { prompts: cleanScanPrompts(input.prompts), groups: [] as ScanSetupGroup[] } : planScan(input);
+  const prompts = planned.prompts;
+  if (prompts.length === 0) throw new ScanInputError("a Scan needs at least one prompt");
   const project = await store.createProject({
     name: input.name,
     brand: input.brand,
@@ -126,7 +295,7 @@ export async function createScan(input: ScanCreateInput): Promise<Project> {
   }
   const assets = cleanOwnAssets(input.assets);
   if (assets.length > 0) await store.setOwnAssets(project.id, JSON.stringify(assets));
-  await store.setSetupDecision(project.id, JSON.stringify(scanSetupRecord(prompts)));
+  await store.setSetupDecision(project.id, JSON.stringify(scanSetupRecord(prompts, planned.groups)));
   await input.dictionary(project.id, [input.brand, ...input.competitors]);
   const sites = [...new Set(input.ownSites.map((s) => siteOf(s.trim())).filter((s): s is string => !!s))];
   if (sites.length > 0) {

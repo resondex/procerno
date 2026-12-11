@@ -6785,6 +6785,9 @@ export const STAGE_KEEP: Record<string, string> = {
   // Scan (2026-12-07, SCAN spec section 6): no buyer; the notes name parts, never words.
   scan_find: "an ask for where to find sources, never for what they say; the kind of material asked for; any quality asked of it, and none added; the topic and any audience; no brand, publisher or source named, no detail added",
   scan_choice: "an ask for a named choice in the category; the category as the seed says it; no brand named; no detail about the asker the seed lacks",
+  // A Scan situation (2026-12-11): the statement several questions follow, reworded on its own; the questions are
+  // attached to every wording afterwards, verbatim.
+  scan_context: "a statement, never a question or a request; who is speaking, as the seed shows it - their role and the kind and size of their organization; every fact the seed states - what has happened, what is going on, what is unknown or wanted; no fact, brand or product added; the first person wherever the seed uses it",
 };
 
 /** Scan stages that are never reworded (a short term is asked as typed, repeated instead). */
@@ -7234,7 +7237,9 @@ export async function generatePhrasings(input: {
           // belongs in the words - that leak is wanted. An invariant cell
           // (the comparison head-to-heads above all) has no owner, and a
           // persona written into the text re-pins it to one buyer's story.
-          (c.situation == null
+          // A Scan situation (2026-12-11) IS the asker's circumstance: the invariant note's "no role in the text"
+          // would contradict its keep note, so it is left off for that stage only.
+          (c.situation == null && c.stage !== "scan_context"
             ? "\n   [invariant cell: the asker persona shapes VOICE only - register, length, question form - and never appears in the words: no role, identity, occupation or life situation in the text]"
             : "") +
           (opts?.avoidWords?.[i]?.length

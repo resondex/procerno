@@ -15,13 +15,15 @@ const Body = z.object({
   category: z.string().trim().min(1).max(120),
   competitors: z.array(z.string().trim().min(1).max(80)).max(12).default([]),
   audience: z.string().trim().max(160).optional(),
-  /** One small batch of questions (the page calls this repeatedly). */
-  questions: z.array(z.object({ kind: z.enum(["scan_choice", "scan_find"]), text: z.string().trim().min(1).max(2000) })).min(1).max(10),
+  /** One small batch of questions (the page calls this repeatedly). A "scan_context" item is a situation that several
+   * questions follow (2026-12-11): it is reworded on its own; the questions are attached to its wordings later. */
+  questions: z.array(z.object({ kind: z.enum(["scan_choice", "scan_find", "scan_context"]), text: z.string().trim().min(1).max(2000) })).min(1).max(10),
   force: z.boolean().optional(),
 });
 
 /** Wordings for Scan questions (2026-12-07, SCAN spec section 6): the tracker's wording writer and checks under the
- * Scan rule sets (stage_structure.ts), with the fixed SCAN_BASE read and no buyer. Short terms never come here. */
+ * Scan rule sets (stage_structure.ts), with the fixed SCAN_BASE read and no buyer. Short terms never come here; a
+ * situation (scan_context) does, and gets its own rule set. */
 export async function POST(req: Request) {
   const auth = await requireMember();
   if (auth instanceof NextResponse) return auth;
