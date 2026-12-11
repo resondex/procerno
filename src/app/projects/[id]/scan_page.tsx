@@ -5,6 +5,7 @@ import Link from "next/link";
 import { BodiesProvider, ExamplesHost, useShowExamples } from "./analysis_panel";
 import { T } from "./type_scale";
 import type { ScanGroupFamily, ScanNodeNums, ScanNum, ScanResultsView } from "@/lib/engine/scan_results";
+import type { ScanPageGroups, ScanPageItem, ScanPagePrompt } from "@/lib/engine/scan_page_props";
 
 /**
  * The Scan results page (2026-12-07, SCAN spec section 8): one page - headline, named, picked (only with "asks what
@@ -16,7 +17,9 @@ import type { ScanGroupFamily, ScanNodeNums, ScanNum, ScanResultsView } from "@/
 export interface ScanPageProps {
   project: { id: string; name: string; brand: string; category: string; search_cap: number | null; codes_source: string | null; engine_set: string[] };
   run: { id: string; status: string; error: string | null; created_at: string } | null;
-  prompts: { intentId: string; text: string; kind: string; wordings: number; repeats: number | null; origin: "engine" | "customer" | null }[];
+  prompts: ScanPagePrompt[];
+  /** Present when the Scan has groups, labels or paired prompts: "The questions" then lists by group. */
+  groups?: ScanPageGroups | null;
   staff: boolean;
 }
 
@@ -118,23 +121,27 @@ export default function ScanPage(props: ScanPageProps) {
       {view && <Results view={view} />}
 
       <Card label="The questions">
-        {KIND_ORDER.filter((k) => prompts.some((p) => p.kind === k)).map((k) => (
-          <div key={k} className="grid gap-1">
-            <div className={`${T.title}`}>{KIND_LABEL[k]}</div>
-            <ul className="grid gap-1">
-              {prompts.filter((p) => p.kind === k).map((p) => (
-                <li key={p.intentId} className={`${T.body} text-ink-2`}>
-                  {p.text}
-                  <span className={`${T.cap} text-ink-3`}>
-                    {" "}
-                    · {k === "scan_term" ? `asked ${p.repeats ?? 1} times on each assistant` : `${p.wordings} wording${p.wordings === 1 ? "" : "s"}`}
-                    {p.origin === "engine" ? " · written by Procerno" : p.origin === "customer" ? " · yours" : ""}
-                  </span>
-                </li>
-              ))}
-            </ul>
-          </div>
-        ))}
+        {props.groups ? (
+          <GroupedQuestions groups={props.groups} />
+        ) : (
+          KIND_ORDER.filter((k) => prompts.some((p) => p.kind === k)).map((k) => (
+            <div key={k} className="grid gap-1">
+              <div className={`${T.title}`}>{KIND_LABEL[k]}</div>
+              <ul className="grid gap-1">
+                {prompts.filter((p) => p.kind === k).map((p) => (
+                  <li key={p.intentId} className={`${T.body} text-ink-2`}>
+                    {p.text}
+                    <span className={`${T.cap} text-ink-3`}>
+                      {" "}
+                      · {countText(p)}
+                      {originText(p.origin)}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          ))
+        )}
       </Card>
     </div>
   );
@@ -144,6 +151,99 @@ export default function ScanPage(props: ScanPageProps) {
     <BodiesProvider runId={run.id}>
       <ExamplesHost>{body}</ExamplesHost>
     </BodiesProvider>
+  );
+}
+
+const countText = (p: { kind: string; wordings: number; repeats: number | null }) =>
+  p.kind === "scan_term" ? `asked ${p.repeats ?? 1} times on each assistant` : `${p.wordings} wording${p.wordings === 1 ? "" : "s"}`;
+const originText = (o: "engine" | "customer" | null) => (o === "engine" ? " · written by Procerno" : o === "customer" ? " · yours" : "");
+
+/** One row inside a group: an ordinary prompt, or a situation shown once with each of its questions under it. */
+function QuestionItem({ item }: { item: ScanPageItem }) {
+  if (item.type === "prompt") {
+    const p = item.prompt;
+    return (
+      <li className={`${T.body} text-ink-2`}>
+        {item.label && <span className="font-medium text-ink">{item.label}: </span>}
+        {p.text}
+        <span className={`${T.cap} text-ink-3`}>
+          {" "}
+          · {KIND_LABEL[p.kind] ?? p.kind} · {countText(p)}
+          {originText(p.origin)}
+        </span>
+      </li>
+    );
+  }
+  return (
+    <li className="grid gap-0.5">
+      <div className={`${T.body} text-ink-2`}>
+        {item.situation}
+        <span className={`${T.cap} text-ink-3`}>
+          {" "}
+          · {item.wordings} wording{item.wordings === 1 ? "" : "s"}
+          {originText(item.origin)}
+        </span>
+      </div>
+      <ul className="grid gap-0.5 pl-4 border-l border-line">
+        {item.questions.map((q) => (
+          <li key={q.intentId} className={`${T.body} text-ink-2`}>
+            {q.label && <span className="font-medium text-ink">{q.label}: </span>}
+            {q.question}
+            <span className={`${T.cap} text-ink-3`}>
+              {" "}
+              · {KIND_LABEL[q.kind] ?? q.kind}
+              {item.origin === null ? originText(q.origin) : ""}
+            </span>
+          </li>
+        ))}
+      </ul>
+    </li>
+  );
+}
+
+const itemKey = (it: ScanPageItem) => (it.type === "prompt" ? it.prompt.intentId : it.key);
+
+function QuestionGroup({ name, items, sub }: { name: string; items: ScanPageItem[]; sub?: boolean }) {
+  return (
+    <div className={`grid gap-1 ${sub ? "pl-3" : ""}`}>
+      <div className={sub ? `${T.body} font-semibold text-ink` : T.title}>{name}</div>
+      <ul className="grid gap-1.5">
+        {items.map((it) => (
+          <QuestionItem key={itemKey(it)} item={it} />
+        ))}
+      </ul>
+    </div>
+  );
+}
+
+/** "The questions" by group (2026-12-11): larger groups as headings with their groups under them, then groups in no
+ * larger group, then prompts in no group. A situation with several questions is shown once. */
+function GroupedQuestions({ groups }: { groups: ScanPageGroups }) {
+  const nested = groups.larger.length > 0;
+  return (
+    <>
+      {groups.larger.map((g2) => (
+        <div key={g2.id} className="grid gap-2">
+          <div className={T.title}>{g2.name}</div>
+          {g2.groups.map((g) => (
+            <QuestionGroup key={g.id} name={g.name} items={g.items} sub />
+          ))}
+        </div>
+      ))}
+      {groups.loose.map((g) => (
+        <QuestionGroup key={g.id} name={g.name} items={g.items} sub={nested} />
+      ))}
+      {groups.ungrouped.length > 0 &&
+        (groups.anyGrouped ? (
+          <QuestionGroup name="Not in a group" items={groups.ungrouped} sub={nested} />
+        ) : (
+          <ul className="grid gap-1.5">
+            {groups.ungrouped.map((it) => (
+              <QuestionItem key={itemKey(it)} item={it} />
+            ))}
+          </ul>
+        ))}
+    </>
   );
 }
 
