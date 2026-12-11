@@ -90,6 +90,11 @@ export default function AppHome({
     // over the newer row. Wait for the save, then open the fresh row.
     const pending = pendingSaves.current.get(d.id);
     if (pending) await pending;
+    // A Scan setup's draft (2026-12-11, tagged mode "scan") continues in the Scan setup, which reads it in full.
+    if ((d.wizard as { mode?: string } | null)?.mode === "scan") {
+      router.push(`/scan/new?draft=${encodeURIComponent(d.id)}`);
+      return;
+    }
     // The list carries only each draft's summary (2026-10-24 egress fix);
     // the wizard state comes from the full row. Never open on the summary:
     // the wizard would save it back over the real state.
@@ -148,6 +153,7 @@ function draftTitle(d: SetupDraft): string {
 
 function draftStatus(d: SetupDraft): string {
     const w = d.wizard as { mode?: SetupMode; step?: keyof typeof STEP_LABEL } | null;
+    if ((w?.mode as string | undefined) === "scan") return `Scan · ${SCAN_STEP_LABEL[(w?.step as string) ?? ""] ?? "setup in progress"}`;
     if (w?.mode !== "grid") return "Visibility scan - retired; continues in the new Scan setup";
     const set = "Buyer Landscape";
     const at = w?.step ? STEP_LABEL[w.step] : d.prompts ? "prompts written" : "setup in progress";
@@ -498,6 +504,9 @@ function RunHint({
   const s = map[run.status];
   return <span className={`text-xs font-medium ${s.cls}`}>{s.label}</span>;
 }
+
+/** A Scan setup draft's step, in the words of the Scan setup's step list (src/app/scan/new/scan_wizard.tsx). */
+const SCAN_STEP_LABEL: Record<string, string> = { brand: "Your brand", situations: "Situations", questions: "Questions", wordings: "Wordings", assistants: "Assistants & search" };
 
 /** The new Scan setup, carrying a retired classic draft's brand and category. */
 function scanSetupHref(brand: string, category: string | null | undefined): string {

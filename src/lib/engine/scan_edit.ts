@@ -5,7 +5,7 @@ import { siteOf } from "./facts/sources";
 import { matchKey } from "../brand_key";
 import { parseScanSetup, type ScanKind, type ScanSetupRecord } from "./scan_results";
 import { scanPairTail } from "./scan_pair_text";
-import { planScanInput, scanCells, scanSetupRecord, ScanInputError, SCAN_TERM_REPEATS, type ScanCreateInput } from "./scan_create";
+import { planScanInput, scanCells, scanCompetitorList, scanSetupRecord, ScanInputError, SCAN_TERM_REPEATS, type ScanCreateInput } from "./scan_create";
 import type { DictionaryEntry, Intent, OwnAsset, Project, Prompt } from "../types";
 
 /**
@@ -22,6 +22,9 @@ export interface ScanFormInput {
   brand: string;
   category: string;
   competitors: string[];
+  /** The rivals for every situation (2026-12-11): the record's list when it keeps one, else every project rival. The
+   * server reads it only when a situation carries its own category or rivals. */
+  everyRivals: string[];
   audience: string | null;
   engines: string[];
   searchCap: number | null;
@@ -40,6 +43,9 @@ export interface ScanFormInput {
     situation: string;
     situationWordings: Wording[];
     origin: "engine" | "customer";
+    /** The situation's own category and rivals (2026-12-11), only when its group keeps them. */
+    category?: string;
+    rivals?: string[];
     /** Each question; wordings, closing and closingWordings appear only when the stored question has them. */
     questions: {
       label: string;
@@ -100,6 +106,7 @@ export function scanFormInput(args: {
     brand: project.brand,
     category: project.category,
     competitors: [...project.competitors],
+    everyRivals: [...(record?.rivals ?? project.competitors)],
     audience: project.audience ?? null,
     engines: [...project.engine_set],
     searchCap: project.search_cap ?? null,
@@ -143,6 +150,7 @@ export function scanFormInput(args: {
 
   const groups = record!.groups ?? [];
   const nameOf = new Map(groups.map((g) => [g.id, g.name] as const));
+  const groupOf = new Map(groups.map((g) => [g.id, g] as const));
   const prompts: ScanFormInput["prompts"] = [];
   const pairs: ScanFormInput["pairs"] = [];
   const pairAt = new Map<string, ScanFormInput["pairs"][number]>();
@@ -164,6 +172,8 @@ export function scanFormInput(args: {
             return { text, asker: w?.asker ?? null, ...(engine ? { engineText: engine, edited: true } : {}) };
           }),
           origin: p.origin,
+          ...(p.group && groupOf.get(p.group)?.category ? { category: groupOf.get(p.group)!.category } : {}),
+          ...(p.group && groupOf.get(p.group)?.rivals?.length ? { rivals: [...groupOf.get(p.group)!.rivals!] } : {}),
           questions: [],
         };
         pairAt.set(p.pair.id, pr);
@@ -259,12 +269,13 @@ export async function updateScan(project: Project, input: ScanUpdateInput): Prom
   const planned = planScanInput(input);
   const prompts = planned.prompts;
   if (prompts.length === 0) throw new ScanInputError("a Scan needs at least one prompt");
+  const competitors = scanCompetitorList(input);
   await store.replaceInstrument(project.id, {
     reset: {
       name: input.name,
       category: input.category,
       audience: input.audience ?? null,
-      competitors: input.competitors,
+      competitors,
       moderators: project.moderators,
       scenarioJourneys: project.scenario_journeys,
       engineSet: input.engines,
@@ -278,13 +289,13 @@ export async function updateScan(project: Project, input: ScanUpdateInput): Prom
   const assets = cleanOwnAssets(input.assets);
   const hadAssets = parseOwnAssets(await store.getOwnAssets(project.id)).length > 0;
   if (assets.length > 0 || hadAssets) await store.setOwnAssets(project.id, assets.length > 0 ? JSON.stringify(assets) : null);
-  await store.setSetupDecision(project.id, JSON.stringify(scanSetupRecord(prompts, planned.groups)));
+  await store.setSetupDecision(project.id, JSON.stringify(scanSetupRecord(prompts, planned.groups, planned.everyRivals)));
 
   // Dictionary: keep every entry; add a bare one for a brand or rival none matches (canonical or alias).
   const before = await store.getDictionary(project.id);
   const known = new Set(before.flatMap((e) => [matchKey(e.canonical), ...e.aliases.map(matchKey)]));
   const add: { canonical: string; aliases: string[]; role: "competitor" | null }[] = [];
-  [input.brand, ...input.competitors].forEach((b, i) => {
+  [input.brand, ...competitors].forEach((b, i) => {
     const t = b.trim();
     if (!t || known.has(matchKey(t))) return;
     known.add(matchKey(t));

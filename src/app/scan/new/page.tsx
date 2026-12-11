@@ -1,13 +1,17 @@
 import { redirect } from "next/navigation";
 import { getAuth } from "@/lib/auth";
 import { ENGINES } from "@/lib/engine/providers";
-import { SCAN_TERM_REPEATS, SCAN_WORDINGS } from "@/lib/engine/scan_create";
-import ScanSetup from "./scan_setup";
-import ScanEdit from "./scan_edit";
+import ScanWizard from "./scan_wizard";
+import ScanOpen from "./scan_edit";
+import { blankState } from "./scan_state";
 
-/** The Scan setup (2026-12-07, SCAN spec section 5): a short flow of its own, never the tracker wizard. With ?edit=<id>
- * (2026-12-11) it reopens a Scan that has not been collected. */
-export default async function NewScanPage({ searchParams }: { searchParams: Promise<{ brand?: string; edit?: string }> }) {
+/** The nine a new Scan starts on (each with search where it has it), as the setup lists them. */
+const SCAN_DEFAULT = ["gpt-6-luna-search", "gpt-6-sol-search", "claude-sonnet-5-search", "claude-opus-5-5-search", "gemini-3.6-flash", "gemini-pro-latest", "grok-4.6", "sonar", "sonar-pro"];
+
+/** The Scan setup (2026-12-11, "Option E - like tracker setup"): the tracker wizard's window with the Scan's five steps.
+ * ?edit=<id> reopens a Scan that has not been collected; ?draft=<id> continues a saved setup; otherwise a new Scan,
+ * starting from ?brand= and ?category= when given. */
+export default async function NewScanPage({ searchParams }: { searchParams: Promise<{ brand?: string; category?: string; edit?: string; draft?: string }> }) {
   const auth = await getAuth();
   if (!auth || auth.shareProjectId) redirect("/login");
   const sp = await searchParams;
@@ -21,7 +25,8 @@ export default async function NewScanPage({ searchParams }: { searchParams: Prom
     retired: Boolean(e.successor),
     successor: e.successor,
   }));
-  // Reopening a Scan (2026-12-11): the form loads from GET /api/scan/<id>, which checks access and refuses a collected Scan.
-  if (sp.edit) return <ScanEdit id={sp.edit.slice(0, 80)} engines={engines} termRepeats={SCAN_TERM_REPEATS} wordingsPer={SCAN_WORDINGS} />;
-  return <ScanSetup initialBrand={(sp.brand ?? "").slice(0, 80)} engines={engines} termRepeats={SCAN_TERM_REPEATS} wordingsPer={SCAN_WORDINGS} />;
+  if (sp.edit) return <ScanOpen kind="edit" id={sp.edit.slice(0, 80)} engines={engines} />;
+  if (sp.draft) return <ScanOpen kind="draft" id={sp.draft.slice(0, 80)} engines={engines} />;
+  const usable = SCAN_DEFAULT.filter((id) => engines.some((e) => e.id === id && e.available));
+  return <ScanWizard engines={engines} initial={blankState((sp.brand ?? "").slice(0, 80), (sp.category ?? "").slice(0, 120), usable)} />;
 }

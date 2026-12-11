@@ -243,6 +243,11 @@ export interface ScanSetupGroup {
   level: 1 | 2;
   /** A level 1 group's level 2 group id; always null on a level 2 group. */
   parent: string | null;
+  /** A situation's own category (2026-12-11, the Scan setup screen); written only when given. Absent = the Scan's
+   * category. Not read by the results yet. */
+  category?: string;
+  /** A situation's own rivals (2026-12-11); written only when given. Not read by the results yet. */
+  rivals?: string[];
 }
 
 /** The setup record a Scan stores in projects.setup_decision (scan_setup route, scripts/load_ms_scan.mts). */
@@ -252,6 +257,9 @@ export interface ScanSetupRecord {
   version: 1 | 2;
   /** Version 2 only. */
   groups?: ScanSetupGroup[];
+  /** The rivals for every situation (2026-12-11): written only when some group carries its own category or rivals.
+   * Absent = every project rival is a rival for every situation. */
+  rivals?: string[];
   prompts: {
     /** The family's first wording - for a paired family, the situation and the question joined with one space (the
      * intent's text: the results match on it). */

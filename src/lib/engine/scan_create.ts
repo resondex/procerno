@@ -75,6 +75,11 @@ export interface ScanPairInput {
     closingWordings?: string[] | null;
   }[];
   origin?: "engine" | "customer";
+  /** The situation's own category (2026-12-11): stored on its group in the setup record when given; never changes the
+   * prompts. */
+  category?: string | null;
+  /** The situation's own rivals (2026-12-11): stored on its group and added to the project's rivals. */
+  rivals?: string[] | null;
 }
 
 /** A level 1 group as entered: its name and, optionally, the name of the level 2 group it is part of. */
@@ -103,6 +108,10 @@ export interface ScanCreateInput {
   groups?: ScanGroupInput[];
   /** Level 2 groups, by name. */
   level2?: { name: string }[];
+  /** The rivals for every situation (2026-12-11). Used only when some situation carries its own category or rivals:
+   * then the project's rivals are these followed by each situation's (scanCompetitorList) and the record keeps them.
+   * Otherwise `competitors` is the rival list, exactly as before. */
+  everyRivals?: string[] | null;
   assets: OwnAsset[];
   /** Sites that count as the brand's own (entered on the Sites tab once the Scan exists). */
   ownSites: string[];
@@ -141,14 +150,17 @@ export function cleanScanPrompts(prompts: ScanPromptInput[]): ScanPromptInput[] 
 }
 
 /** The setup record. Version 1 (byte-identical to before 2026-12-11) when no family carries a group, a label or a
- * pair; version 2 otherwise, with the group list and each family's group id, label and pair. */
-export function scanSetupRecord(prompts: ScanPromptInput[], groups: ScanSetupGroup[] = []): ScanSetupRecord {
+ * pair; version 2 otherwise, with the group list and each family's group id, label and pair. `everyRivals` (the rivals
+ * for every situation) is written only when given - planScan gives it only when a group carries its own category or
+ * rivals. */
+export function scanSetupRecord(prompts: ScanPromptInput[], groups: ScanSetupGroup[] = [], everyRivals?: string[] | null): ScanSetupRecord {
   const v2 = groups.length > 0 || prompts.some((p) => p.group?.trim() || p.label?.trim() || p.pair);
   const idOf = new Map(groups.filter((g) => g.level === 1).map((g) => [g.name.toLowerCase(), g.id]));
   return {
     kind: "scan",
     version: v2 ? 2 : 1,
     ...(v2 ? { groups } : {}),
+    ...(v2 && everyRivals ? { rivals: everyRivals } : {}),
     prompts: prompts.map((p) => ({
       seed: p.seed,
       kind: p.kind,
@@ -168,6 +180,31 @@ export function scanSetupRecord(prompts: ScanPromptInput[], groups: ScanSetupGro
 }
 
 const ci = (s: string) => s.trim().toLowerCase();
+
+/** Names trimmed, empties dropped, the first spelling of each kept (case-blind). */
+export function uniqueNames(names: (string | null | undefined)[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const n of names) {
+    const t = (n ?? "").trim();
+    if (!t || seen.has(ci(t))) continue;
+    seen.add(ci(t));
+    out.push(t);
+  }
+  return out;
+}
+
+/** True when some situation carries its own category or rivals (2026-12-11). */
+export function usesSituationExtras(pairs: ScanPairInput[] | undefined): boolean {
+  return (pairs ?? []).some((p) => !!p.category?.trim() || uniqueNames(p.rivals ?? []).length > 0);
+}
+
+/** The project's rival list. With situations that carry their own category or rivals: the rivals for every situation
+ * followed by each situation's, first appearance wins, no repeats (case-blind). Otherwise `competitors`, unchanged. */
+export function scanCompetitorList(input: Pick<ScanCreateInput, "competitors" | "pairs" | "everyRivals">): string[] {
+  if (!usesSituationExtras(input.pairs)) return input.competitors;
+  return uniqueNames([...(input.everyRivals ?? []), ...(input.pairs ?? []).flatMap((p) => p.rivals ?? [])]);
+}
 
 /** A paired situation's families: the situation's wordings cleaned once (trimmed, deduped case-blind against the
  * original and each other), then every question attached verbatim to the same wordings in the same order. The joined
@@ -265,7 +302,7 @@ export function expandScanPairs(pairs: ScanPairInput[]): ScanPromptInput[] {
  * group name resolved. Refuses a duplicate group name in one level, a parent that does not exist, a paired family that
  * would collide with another family, a label used twice in one level 1 group, and more than SCAN_FAMILIES_MAX
  * families. Groups that end up holding nothing are left out. */
-export function planScan(input: Pick<ScanCreateInput, "prompts" | "pairs" | "groups" | "level2">): { prompts: ScanPromptInput[]; groups: ScanSetupGroup[] } {
+export function planScan(input: Pick<ScanCreateInput, "prompts" | "pairs" | "groups" | "level2" | "everyRivals">): { prompts: ScanPromptInput[]; groups: ScanSetupGroup[]; everyRivals?: string[] } {
   const loose = cleanScanPrompts(input.prompts.map((p) => ({ ...p, pair: null })));
   const paired = expandScanPairs(input.pairs ?? []);
   const seeds = new Set(loose.map((p) => ci(p.seed)));
@@ -312,17 +349,34 @@ export function planScan(input: Pick<ScanCreateInput, "prompts" | "pairs" | "gro
   const used1 = new Set(prompts.map((p) => p.group?.trim()).filter((g): g is string => !!g).map(ci));
   const kept1 = l1.filter((g) => used1.has(ci(g.name)));
   const used2 = new Set(kept1.map((g) => g.parent).filter((x): x is string => !!x));
+  // A situation's own category and rivals (2026-12-11), on its group: the first category given, the rivals merged.
+  const extras = new Map<string, { category: string; rivals: string[] }>();
+  for (const pr of input.pairs ?? []) {
+    const key = ci(pr.group ?? "");
+    if (!key) continue;
+    const cur = extras.get(key) ?? { category: "", rivals: [] };
+    extras.set(key, { category: cur.category || pr.category?.trim() || "", rivals: uniqueNames([...cur.rivals, ...(pr.rivals ?? [])]) });
+  }
+  const withExtras = (name: string) => {
+    const x = extras.get(ci(name));
+    return { ...(x?.category ? { category: x.category } : {}), ...(x && x.rivals.length > 0 ? { rivals: x.rivals } : {}) };
+  };
   const groups: ScanSetupGroup[] = [
     ...l2.filter((g) => used2.has(g.id)).map((g) => ({ id: g.id, name: g.name, level: 2 as const, parent: null })),
-    ...kept1.map((g) => ({ id: g.id, name: g.name, level: 1 as const, parent: g.parent })),
+    ...kept1.map((g) => ({ id: g.id, name: g.name, level: 1 as const, parent: g.parent, ...withExtras(g.name) })),
   ];
+  const extra = usesSituationExtras(input.pairs);
   // Families name their group as entered; the record stores its id (scanSetupRecord matches case-blind).
-  return { prompts: prompts.map((p) => (p.group?.trim() ? { ...p, group: p.group.trim() } : { ...p, group: null })), groups };
+  return {
+    prompts: prompts.map((p) => (p.group?.trim() ? { ...p, group: p.group.trim() } : { ...p, group: null })),
+    groups,
+    ...(extra ? { everyRivals: uniqueNames(input.everyRivals ?? []) } : {}),
+  };
 }
 
 /** The planned families and groups for create and edit alike. No groups and no pairs: exactly the prompts and record
  * as before 2026-12-11 (cleanScanPrompts); otherwise planScan. */
-export function planScanInput(input: Pick<ScanCreateInput, "prompts" | "pairs" | "groups" | "level2">): { prompts: ScanPromptInput[]; groups: ScanSetupGroup[] } {
+export function planScanInput(input: Pick<ScanCreateInput, "prompts" | "pairs" | "groups" | "level2" | "everyRivals">): { prompts: ScanPromptInput[]; groups: ScanSetupGroup[]; everyRivals?: string[] } {
   const plain = !(input.pairs?.length || input.groups?.length || input.level2?.length || input.prompts.some((p) => p.group?.trim() || p.label?.trim()));
   return plain ? { prompts: cleanScanPrompts(input.prompts), groups: [] as ScanSetupGroup[] } : planScan(input);
 }
@@ -343,10 +397,11 @@ export async function createScan(input: ScanCreateInput): Promise<Project> {
   const planned = planScanInput(input);
   const prompts = planned.prompts;
   if (prompts.length === 0) throw new ScanInputError("a Scan needs at least one prompt");
+  const competitors = scanCompetitorList(input);
   const project = await store.createProject({
     name: input.name,
     brand: input.brand,
-    competitors: input.competitors,
+    competitors,
     category: input.category,
     audience: input.audience ?? null,
     userId: input.userId,
@@ -363,8 +418,8 @@ export async function createScan(input: ScanCreateInput): Promise<Project> {
   }
   const assets = cleanOwnAssets(input.assets);
   if (assets.length > 0) await store.setOwnAssets(project.id, JSON.stringify(assets));
-  await store.setSetupDecision(project.id, JSON.stringify(scanSetupRecord(prompts, planned.groups)));
-  await input.dictionary(project.id, [input.brand, ...input.competitors]);
+  await store.setSetupDecision(project.id, JSON.stringify(scanSetupRecord(prompts, planned.groups, planned.everyRivals)));
+  await input.dictionary(project.id, [input.brand, ...competitors]);
   const sites = [...new Set(input.ownSites.map((s) => siteOf(s.trim())).filter((s): s is string => !!s))];
   if (sites.length > 0) {
     const target = (await store.getDictionary(project.id)).find((e) => matchKey(e.canonical) === matchKey(input.brand));

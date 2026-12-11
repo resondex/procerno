@@ -68,6 +68,7 @@ export async function PUT(req: Request, { params }: { params: Promise<{ id: stri
       pairs: data.pairs,
       groups: data.groups,
       level2: data.level2,
+      everyRivals: data.everyRivals ?? null,
       assets: data.assets,
       ownSites: data.ownSites,
     });

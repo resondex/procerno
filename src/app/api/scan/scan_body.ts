@@ -12,12 +12,17 @@ const Wording = z.object({
   edited: z.boolean().optional(),
 });
 const GroupName = z.string().trim().min(1).max(80);
+const Rival = z.string().trim().min(1).max(80);
+/** Rivals a Scan may name in all (2026-12-11): per-situation rivals add up past the tracker's twelve. */
+const SCAN_RIVALS_MAX = 60;
 export const Body = z.object({
   setupId: z.string().uuid().optional(),
   name: z.string().trim().min(1).max(120).optional(),
   brand: z.string().trim().min(1).max(80),
   category: z.string().trim().min(1).max(120),
-  competitors: z.array(z.string().trim().min(1).max(80)).max(12).default([]),
+  competitors: z.array(Rival).max(SCAN_RIVALS_MAX).default([]),
+  /** The rivals for every situation (2026-12-11); read only when a situation carries its own category or rivals. */
+  everyRivals: z.array(Rival).max(SCAN_RIVALS_MAX).optional(),
   audience: z.string().trim().max(160).optional(),
   engines: z.array(z.string().trim().min(1).max(80)).min(1).max(ENGINES.length),
   /** null = the product default, 0 = no cap. */
@@ -45,6 +50,9 @@ export const Body = z.object({
         situation: z.string().trim().min(1).max(2000),
         situationWordings: z.array(Wording).max(SCAN_WORDINGS - 1).default([]),
         origin: z.enum(["engine", "customer"]).optional(),
+        /** The situation's own category and rivals (2026-12-11), kept on its group. */
+        category: z.string().trim().max(120).nullable().optional(),
+        rivals: z.array(Rival).max(SCAN_RIVALS_MAX).optional(),
         questions: z
           .array(
             z.object({

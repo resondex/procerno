@@ -21,6 +21,11 @@
  *  9. the product-kind predicates, the Sample stage menu, the kind rule, the brand profile request.
  * 10. reopening a Scan in setup: the form rebuilt from the store plans back to the same prompts and an equivalent
  *     record (grouped, flat, and with no record), and an edit replaces the Scan in place, keeping the dictionary.
+ * 11. reworded questions and closing lines.
+ * 12. a situation's own category and rivals and the rivals for every situation (stored on the group and the record,
+ *     the project's rivals in order, round trips, a legacy record), and the setup screen's state (scan_state.ts): every
+ *     stored Scan here goes through it to the same prompts and record, its preview joins to the stored prompts, and
+ *     its wordings check blocks a short Paraphrase question.
  *
  *   npx tsx scripts/sample_scan_test.mts     (in scripts/check_all.sh as "samplescan")
  */
@@ -549,6 +554,134 @@ ok("profile request with category names it", suggest.brandProfileUserContent("Br
     same("reworded round trip: equivalent record", norm(sc.scanSetupRecord(rwRe.prompts, rwRe.groups)), norm(JSON.parse((await store.getSetupDecision(rw.id))!)));
     await se.updateScan(await store.getProject(rw.id), rwForm);
     same("reworded save unchanged: stored prompts identical", await storedTexts(rw.id), rwPlan.prompts.map((p: any) => [p.kind, p.seed, [p.seed, ...p.wordings.map((w: any) => w.text)]]));
+  }
+
+  // 12. A situation's own category and rivals, and the rivals for every situation (2026-12-11, the Scan setup screen):
+  // stored on the group and the record, the project's rivals in order, round trips; with none of it, unchanged.
+  {
+    const st = await import(ROOT + "/src/app/scan/new/scan_state.ts");
+    const grp = (rec: any) => (rec.groups ?? []).map((g: any) => [g.name, g.category ?? null, g.rivals ?? null]);
+    const two = (extra: any) => ({
+      name: "Extras",
+      brand: "Brand X",
+      category: "AI tools",
+      competitors: ["Old Rival"],
+      audience: null,
+      userId: null,
+      engines: ["claude-sonnet-5"],
+      searchCap: null,
+      prompts: [],
+      pairs: [
+        { group: "CFO", situation: "I run finance.", situationWordings: sw(9, "F"), questions: [{ label: "Pick", text: "Which tool tracks AI value?", kind: "scan_choice" }], ...(extra.a ?? {}) },
+        { group: "CHRO", situation: "I run people.", situationWordings: sw(9, "H"), questions: [{ label: "Pick", text: "Which training should we buy?", kind: "scan_choice" }], ...(extra.b ?? {}) },
+      ],
+      groups: [],
+      level2: [],
+      assets: [],
+      ownSites: [],
+      dictionary: sc.bareDictionary,
+      ...(extra.top ?? {}),
+    });
+    // None used: everyRivals alone changes nothing - the rivals are `competitors`, the record as before.
+    const plainIn: any = two({});
+    const plainEvery: any = two({ top: { everyRivals: ["Something Else"] } });
+    same("no extras: rivals are the competitors as given", sc.scanCompetitorList(plainEvery), ["Old Rival"]);
+    same("no extras: record byte-identical with or without everyRivals", JSON.stringify(sc.scanSetupRecord(sc.planScanInput(plainEvery).prompts, sc.planScanInput(plainEvery).groups, sc.planScanInput(plainEvery).everyRivals)), JSON.stringify(sc.scanSetupRecord(sc.planScanInput(plainIn).prompts, sc.planScanInput(plainIn).groups)));
+    ok("no extras: no rivals on the record or its groups", !("rivals" in sc.scanSetupRecord(sc.planScanInput(plainEvery).prompts, sc.planScanInput(plainEvery).groups, sc.planScanInput(plainEvery).everyRivals)) && grp(sc.scanSetupRecord(sc.planScanInput(plainIn).prompts, sc.planScanInput(plainIn).groups)).every((g: any) => g[1] === null && g[2] === null));
+    same("no extras: families identical", famTexts(sc.planScanInput(plainEvery).prompts), famTexts(sc.planScanInput(plainIn).prompts));
+
+    // Used: per-situation category and rivals, rivals for every situation; the union in order, first spelling wins.
+    const xIn: any = two({
+      a: { category: "AI value measurement", rivals: ["Deloitte", "McKinsey", "openai"] },
+      b: { rivals: ["IBM", "deloitte", "Google"] },
+      top: { everyRivals: ["OpenAI", "Google"] },
+    });
+    same("extras: project rivals = every-situation rivals, then each situation's, no repeats", sc.scanCompetitorList(xIn), ["OpenAI", "Google", "Deloitte", "McKinsey", "IBM"]);
+    const xPlan = sc.planScanInput(xIn);
+    same("extras: families unchanged by the extras", famTexts(xPlan.prompts), famTexts(sc.planScanInput(plainIn).prompts));
+    const xRec = sc.scanSetupRecord(xPlan.prompts, xPlan.groups, xPlan.everyRivals);
+    same("extras: groups carry category and rivals only when given", grp(xRec), [["CFO", "AI value measurement", ["Deloitte", "McKinsey", "openai"]], ["CHRO", null, ["IBM", "deloitte", "Google"]]]);
+    same("extras: the record keeps the rivals for every situation", xRec.rivals, ["OpenAI", "Google"]);
+    // A category alone (no rivals anywhere) still keeps the record's rivals, so the form reads back right.
+    const catOnly: any = two({ a: { category: "Finance AI" }, top: { everyRivals: ["Old Rival"] } });
+    const cp = sc.planScanInput(catOnly);
+    same("category only: record rivals written", sc.scanSetupRecord(cp.prompts, cp.groups, cp.everyRivals).rivals, ["Old Rival"]);
+    same("category only: project rivals are the every-situation rivals", sc.scanCompetitorList(catOnly), ["Old Rival"]);
+
+    // Through the store: create, read the form back, save it unchanged.
+    const made = await sc.createScan(xIn);
+    const proj = await store.getProject(made.id);
+    same("extras create: project rivals stored in order", proj.competitors, ["OpenAI", "Google", "Deloitte", "McKinsey", "IBM"]);
+    same("extras create: a dictionary entry for every rival", (await store.getDictionary(made.id)).map((e: any) => e.canonical).sort(), ["Brand X", "Deloitte", "Google", "IBM", "McKinsey", "OpenAI"]);
+    const xForm = await se.loadScanForm(proj);
+    same("extras form: rivals for every situation", xForm.everyRivals, ["OpenAI", "Google"]);
+    same("extras form: each situation's category and rivals", xForm.pairs.map((p: any) => [p.group, p.category ?? null, p.rivals ?? null]), [["CFO", "AI value measurement", ["Deloitte", "McKinsey", "openai"]], ["CHRO", null, ["IBM", "deloitte", "Google"]]]);
+    const before = await store.getSetupDecision(made.id);
+    const dictBefore = await store.getDictionary(made.id);
+    await se.updateScan(proj, xForm);
+    same("extras save unchanged: record byte-identical", await store.getSetupDecision(made.id), before);
+    same("extras save unchanged: rivals unchanged", (await store.getProject(made.id)).competitors, proj.competitors);
+    same("extras save unchanged: dictionary unchanged", (await store.getDictionary(made.id)).map((e: any) => [e.id, e.canonical]), dictBefore.map((e: any) => [e.id, e.canonical]));
+    // An edit that adds a rival to one situation: a bare entry for it, nothing deleted.
+    const added: any = { ...xForm, pairs: xForm.pairs.map((p: any, i: number) => (i === 1 ? { ...p, rivals: [...p.rivals, "Anthropic"] } : p)) };
+    await se.updateScan(await store.getProject(made.id), added);
+    same("extras edit: the new rival joins the end of the list", (await store.getProject(made.id)).competitors, ["OpenAI", "Google", "Deloitte", "McKinsey", "IBM", "Anthropic"]);
+    const dAfter = await store.getDictionary(made.id);
+    ok("extras edit: a bare entry for the new rival, every old entry kept", dAfter.length === dictBefore.length + 1 && dAfter.some((e: any) => e.canonical === "Anthropic" && e.aliases.length === 0) && dictBefore.every((e: any) => dAfter.some((x: any) => x.id === e.id)));
+
+    // A legacy record (no extras) reads every project rival as a rival for every situation, no per-situation ones.
+    const legacy = await sc.createScan(plainIn);
+    const lForm = await se.loadScanForm(await store.getProject(legacy.id));
+    same("legacy form: every project rival is a rival for every situation", lForm.everyRivals, ["Old Rival"]);
+    ok("legacy form: no per-situation category or rivals", lForm.pairs.every((p: any) => p.category === undefined && p.rivals === undefined));
+
+    // The setup screen's state: a stored form round-trips through it to the same body the form would send.
+    const viaState = (form: any) => {
+      const body: any = st.toBody(st.fromForm(form));
+      return { ...form, ...body, name: body.name ?? form.name, audience: body.audience ?? null };
+    };
+    for (const [label, form] of [["extras", xForm], ["legacy", lForm], ["grouped", await se.loadScanForm(await store.getProject(made.id))]] as [string, any][]) {
+      const b = viaState(form);
+      const p1 = sc.planScanInput(form);
+      const p2 = sc.planScanInput(b);
+      same(`screen state ${label}: same prompts`, famTexts(p2.prompts), famTexts(p1.prompts));
+      same(`screen state ${label}: same record`, JSON.stringify(sc.scanSetupRecord(p2.prompts, p2.groups, p2.everyRivals)), JSON.stringify(sc.scanSetupRecord(p1.prompts, p1.groups, p1.everyRivals)));
+      same(`screen state ${label}: same rivals`, sc.scanCompetitorList(b), sc.scanCompetitorList(form));
+    }
+    // The section 10 and 11 Scans (loose prompts, groups with larger groups, reworded questions, closings).
+    const all = await store.listProjects();
+    const scans = all.filter((x: any) => x.kind === "scan");
+    ok("screen state: the stored Scans checked include grouped, flat, reworded and extras ones", scans.length >= 5 && ["Edited", "Flat", "Reworded", "Extras"].every((n) => scans.some((x: any) => x.name === n)), scans.map((x: any) => x.name).join(", "));
+    for (const pj of scans) {
+      const form = await se.loadScanForm(pj);
+      const b = viaState(form);
+      const p1 = sc.planScanInput(form);
+      const p2 = sc.planScanInput(b);
+      same(`screen state "${pj.name}": same prompts`, famTexts(p2.prompts), famTexts(p1.prompts));
+      same(`screen state "${pj.name}": same record`, JSON.stringify(sc.scanSetupRecord(p2.prompts, p2.groups, p2.everyRivals)), JSON.stringify(sc.scanSetupRecord(p1.prompts, p1.groups, p1.everyRivals)));
+    }
+    // The preview reads exactly the stored prompt.
+    const rwForm = await se.loadScanForm(all.find((x: any) => x.name === "Reworded"));
+    const rs = st.fromForm(rwForm);
+    const sit = rs.sits[0];
+    const stored = sc.planScanInput(rwForm).prompts;
+    let match = 0;
+    rs.cols.forEach((col: any, qi: number) => {
+      const fam = stored[qi];
+      const texts = [fam.seed, ...fam.wordings.map((w: any) => w.text)];
+      texts.forEach((t: string, n: number) => {
+        const p = st.promptParts(rs, sit, col, n);
+        if ([p.sit, p.q, p.c].filter(Boolean).join(" ") === t) match++;
+      });
+    });
+    same("preview: every prompt part joins to the stored prompt", match, 30);
+    // The screen's checks: a Paraphrase question short of its situation's wordings blocks the wordings step.
+    const blocked = st.fromForm(rwForm);
+    const pick = blocked.cols.find((c: any) => c.label === "Pick");
+    blocked.cells[blocked.sits[0].uid][pick.uid].wordings = blocked.cells[blocked.sits[0].uid][pick.uid].wordings.slice(1);
+    ok("check: a short Paraphrase question blocks the wordings step", /has 9 wordings; its situation has 10/.test(st.stepProblem(blocked, 3) ?? ""), String(st.stepProblem(blocked, 3)));
+    blocked.cells[blocked.sits[0].uid][pick.uid].qPara = false;
+    ok("check: switched to Same it needs nothing", st.stepProblem(blocked, 3) === null, String(st.stepProblem(blocked, 3)));
   }
 }
 

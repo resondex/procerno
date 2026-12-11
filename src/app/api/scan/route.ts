@@ -52,6 +52,7 @@ export async function POST(req: Request) {
       pairs: data.pairs,
       groups: data.groups,
       level2: data.level2,
+      everyRivals: data.everyRivals ?? null,
       assets: data.assets,
       ownSites: data.ownSites,
       // The alias call runs inside the create (the own sites need the brand's entry).

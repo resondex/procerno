@@ -13,7 +13,8 @@ export const maxDuration = 300;
 const Body = z.object({
   brand: z.string().trim().min(1).max(80),
   category: z.string().trim().min(1).max(120),
-  competitors: z.array(z.string().trim().min(1).max(80)).max(12).default([]),
+  // Up to 60 (2026-12-11): a situation's own rivals plus the rivals for every situation.
+  competitors: z.array(z.string().trim().min(1).max(80)).max(60).default([]),
   audience: z.string().trim().max(160).optional(),
   /** One small batch of questions (the page calls this repeatedly). A "scan_context" item is a situation that several
    * questions follow (2026-12-11): it is reworded on its own; the questions are attached to its wordings later. */
