@@ -1895,9 +1895,10 @@ export const pgStore: Store = {
           engine_set = ${JSON.stringify(reset.engineSet)},
           reason_taxonomy = ${JSON.stringify(reset.reasonTaxonomy)}
           WHERE id = ${projectId}`;
+        if (reset.brand !== undefined) await tx`UPDATE projects SET brand = ${reset.brand} WHERE id = ${projectId}`;
         await tx`DELETE FROM prompts WHERE project_id = ${projectId}`;
         await tx`DELETE FROM intents WHERE project_id = ${projectId}`;
-        await tx`DELETE FROM dictionary_entries WHERE project_id = ${projectId}`;
+        if (!reset.keepDictionary) await tx`DELETE FROM dictionary_entries WHERE project_id = ${projectId}`;
       }
       if (intentRows.length > 0) {
         await tx`INSERT INTO intents ${tx(intentRows, "id", "project_id", "stage", "layer", "situation", "angle", "mode", "qtype", "concern", "text")}`;

@@ -2136,9 +2136,10 @@ export const sqliteStore: Store = {
           JSON.stringify(reset.engineSet), JSON.stringify(reset.reasonTaxonomy),
           projectId
         );
+        if (reset.brand !== undefined) db.prepare("UPDATE projects SET brand = ? WHERE id = ?").run(reset.brand, projectId);
         db.prepare("DELETE FROM prompts WHERE project_id = ?").run(projectId);
         db.prepare("DELETE FROM intents WHERE project_id = ?").run(projectId);
-        db.prepare("DELETE FROM dictionary_entries WHERE project_id = ?").run(projectId);
+        if (!reset.keepDictionary) db.prepare("DELETE FROM dictionary_entries WHERE project_id = ?").run(projectId);
       }
       for (const c of input.cells) {
         const intentId = crypto.randomUUID();

@@ -21,6 +21,8 @@ export interface ScanPageProps {
   /** Present when the Scan has groups, labels or paired prompts: "The questions" then lists by group. */
   groups?: ScanPageGroups | null;
   staff: boolean;
+  /** A member who may change the Scan, and the Scan has no run yet: the "Edit setup" link shows. */
+  canEdit?: boolean;
 }
 
 const KIND_LABEL: Record<string, string> = { scan_choice: "Asks what to get", scan_find: "Asks where to find", scan_term: "Short term" };
@@ -62,6 +64,11 @@ function Status({ props }: { props: ScanPageProps }) {
   return (
     <div className={`${T.sec} flex flex-wrap items-center gap-x-3 gap-y-1`}>
       <span>{text}</span>
+      {props.canEdit && !run && (
+        <Link href={`/scan/new?edit=${project.id}`} className="text-ink-2 underline underline-offset-2 hover:text-ink">
+          Edit setup
+        </Link>
+      )}
       {staff && (
         <Link href={`/projects/${project.id}?view=dashboard`} className="text-primary underline underline-offset-2">
           Staff: open the run tools and the brand board

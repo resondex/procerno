@@ -260,10 +260,27 @@ export function planScan(input: Pick<ScanCreateInput, "prompts" | "pairs" | "gro
   return { prompts: prompts.map((p) => (p.group?.trim() ? { ...p, group: p.group.trim() } : { ...p, group: null })), groups };
 }
 
-export async function createScan(input: ScanCreateInput): Promise<Project> {
-  // No groups and no pairs: exactly the prompts and record as before 2026-12-11.
+/** The planned families and groups for create and edit alike. No groups and no pairs: exactly the prompts and record
+ * as before 2026-12-11 (cleanScanPrompts); otherwise planScan. */
+export function planScanInput(input: Pick<ScanCreateInput, "prompts" | "pairs" | "groups" | "level2">): { prompts: ScanPromptInput[]; groups: ScanSetupGroup[] } {
   const plain = !(input.pairs?.length || input.groups?.length || input.level2?.length || input.prompts.some((p) => p.group?.trim() || p.label?.trim()));
-  const planned = plain ? { prompts: cleanScanPrompts(input.prompts), groups: [] as ScanSetupGroup[] } : planScan(input);
+  return plain ? { prompts: cleanScanPrompts(input.prompts), groups: [] as ScanSetupGroup[] } : planScan(input);
+}
+
+/** The instrument rows replaceInstrument writes for planned families: one intent per family, its first wording then
+ * the others. */
+export function scanCells(prompts: ScanPromptInput[]) {
+  return prompts.map((p) => ({
+    intent: { stage: p.kind, layer: LAYER[p.kind], situation: null, angle: "generic", qtype: QTYPE[p.kind], text: p.seed },
+    prompts: [
+      { text: p.seed, theme: THEME[p.kind], asker: null, repeats: p.kind === "scan_term" ? p.repeats ?? SCAN_TERM_REPEATS : null },
+      ...(p.wordings ?? []).map((w) => ({ text: w.text, theme: THEME[p.kind], asker: w.asker ?? null })),
+    ],
+  }));
+}
+
+export async function createScan(input: ScanCreateInput): Promise<Project> {
+  const planned = planScanInput(input);
   const prompts = planned.prompts;
   if (prompts.length === 0) throw new ScanInputError("a Scan needs at least one prompt");
   const project = await store.createProject({
@@ -279,16 +296,7 @@ export async function createScan(input: ScanCreateInput): Promise<Project> {
     searchCap: input.searchCap,
   });
   try {
-    await store.replaceInstrument(project.id, {
-      reset: null,
-      cells: prompts.map((p) => ({
-        intent: { stage: p.kind, layer: LAYER[p.kind], situation: null, angle: "generic", qtype: QTYPE[p.kind], text: p.seed },
-        prompts: [
-          { text: p.seed, theme: THEME[p.kind], asker: null, repeats: p.kind === "scan_term" ? p.repeats ?? SCAN_TERM_REPEATS : null },
-          ...(p.wordings ?? []).map((w) => ({ text: w.text, theme: THEME[p.kind], asker: w.asker ?? null })),
-        ],
-      })),
-    });
+    await store.replaceInstrument(project.id, { reset: null, cells: scanCells(prompts) });
   } catch (err) {
     await store.deleteProject(project.id).catch(() => {});
     throw err;

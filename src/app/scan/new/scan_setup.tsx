@@ -5,6 +5,7 @@ import { useRouter } from "next/navigation";
 import Link from "next/link";
 import { EnginePicker, defaultEnginesFor, type EngineOption } from "@/app/components/engine_picker";
 import { T } from "@/app/projects/[id]/type_scale";
+import type { ScanFormInput } from "@/lib/engine/scan_edit";
 
 /**
  * The Scan setup (2026-12-07, SCAN spec section 5). Five parts on one page, top to bottom:
@@ -19,6 +20,9 @@ import { T } from "@/app/projects/[id]/type_scale";
  * situation may be followed by several questions: the situation gets its ten wordings and each question is attached,
  * as written, to every one of them. Unused, the page works exactly as before.
  * Creating makes a project of kind "scan" and opens it. No run is started.
+ * With `edit` (2026-12-11) the page opens on a stored Scan's form and saves it in place (PUT /api/scan/<id>). Saved
+ * wordings arrive written, exactly as wordings written on this page: nothing is rewritten unless the person changes a
+ * situation or asks for new wordings, and opening the page calls no model.
  */
 
 type Kind = "scan_choice" | "scan_find" | "scan_term";
@@ -59,6 +63,8 @@ interface PairQuestion {
 /** A situation followed by several questions: the situation's wordings (null = not written yet) and its questions. */
 interface Pair {
   id: number;
+  /** Who wrote it, when the situation came from a saved Scan; absent on a new one (the server reads it as yours). */
+  origin?: "engine" | "customer";
   group: string;
   situation: string;
   wordings: Wording[] | null;
@@ -68,43 +74,88 @@ const PAIR_QUESTIONS_MAX = 6;
 
 const lines = (s: string) => s.split("\n").map((l) => l.trim()).filter(Boolean);
 
+const toWording = (w: { text: string; asker?: string | null; engineText?: string; edited?: boolean }): Wording => ({
+  text: w.text,
+  asker: w.asker ?? null,
+  ...(w.edited && w.engineText ? { engineText: w.engineText, edited: true } : {}),
+});
+const isQKind = (k: string | null | undefined): k is QKind => k === "scan_choice" || k === "scan_find";
+
+/** The page's starting state for a saved Scan (rows, situations, larger groups) and the next free id. */
+function fromForm(form: ScanFormInput | undefined, termRepeats: number) {
+  let id = 1;
+  if (!form) return { rows: [] as Row[], pairs: [] as Pair[], partOf: {} as Record<string, string>, nextId: id };
+  const rows: Row[] = form.prompts.map((p) => ({
+    id: id++,
+    seed: p.seed,
+    kind: p.kind,
+    kindSuggested: p.kindSuggested,
+    origin: p.origin,
+    repeats: p.kind === "scan_term" ? p.repeats ?? termRepeats : termRepeats,
+    wordings: p.kind !== "scan_term" && p.wordings.length > 0 ? p.wordings.map(toWording) : null,
+    group: p.group ?? "",
+    label: p.label ?? "",
+  }));
+  const pairs: Pair[] = form.pairs.map((p) => ({
+    id: id++,
+    origin: p.origin,
+    group: p.group,
+    situation: p.situation,
+    wordings: p.situationWordings.length > 0 ? p.situationWordings.map(toWording) : null,
+    questions: p.questions.map((q) => ({ id: id++, label: q.label, text: q.text, kind: q.kind, kindSuggested: isQKind(q.kindSuggested) ? q.kindSuggested : null })),
+  }));
+  const partOf: Record<string, string> = {};
+  for (const g of form.groups) if (g.parent) partOf[g.name.toLowerCase()] = g.parent;
+  return { rows, pairs, partOf, nextId: id };
+}
+
+/** The search setting a saved Scan opens on: no cap, or its cap (the product default, 3, when it had none). */
+const DEFAULT_CAP = 3;
+
 export default function ScanSetup({
   initialBrand,
   engines,
   termRepeats,
   wordingsPer,
+  edit,
 }: {
   initialBrand: string;
   engines: EngineOption[];
   termRepeats: number;
   wordingsPer: number;
+  /** A saved Scan to change (2026-12-11). */
+  edit?: { id: string; form: ScanFormInput };
 }) {
   const router = useRouter();
+  const form = edit?.form;
+  const [start] = useState(() => fromForm(form, termRepeats));
   const [setupId] = useState<string>(() => (typeof crypto !== "undefined" && "randomUUID" in crypto ? crypto.randomUUID() : ""));
   const headers = useMemo(() => ({ "Content-Type": "application/json", ...(setupId ? { "x-setup-id": setupId } : {}) }), [setupId]);
-  const nextId = useRef(1);
+  const nextId = useRef(start.nextId);
 
   const [brand, setBrand] = useState(initialBrand);
-  const [category, setCategory] = useState("");
-  const [rivals, setRivals] = useState("");
-  const [audience, setAudience] = useState("");
+  const [category, setCategory] = useState(form?.category ?? "");
+  const [rivals, setRivals] = useState(form ? form.competitors.join("\n") : "");
+  const [audience, setAudience] = useState(form?.audience ?? "");
   const [profileState, setProfileState] = useState<"idle" | "busy" | "error">("idle");
   const [profileNote, setProfileNote] = useState<string | null>(null);
 
-  const [rows, setRows] = useState<Row[]>([]);
-  const [pairs, setPairs] = useState<Pair[]>([]);
+  const [rows, setRows] = useState<Row[]>(start.rows);
+  const [pairs, setPairs] = useState<Pair[]>(start.pairs);
   /** Level 1 group name (case-blind key) -> the larger group it is part of. */
-  const [partOf, setPartOf] = useState<Record<string, string>>({});
+  const [partOf, setPartOf] = useState<Record<string, string>>(start.partOf);
   const [paste, setPaste] = useState("");
   const [busy, setBusy] = useState<string | null>(null);
   const [note, setNote] = useState<string | null>(null);
 
-  const [sites, setSites] = useState("");
-  const [pieces, setPieces] = useState("");
-  const [selected, setSelected] = useState<string[]>(() => defaultEnginesFor("search", engines));
-  const [capMode, setCapMode] = useState<"cap" | "none">("cap");
-  const [cap, setCap] = useState(3);
-  const [name, setName] = useState("");
+  const [sites, setSites] = useState(form ? form.ownSites.join("\n") : "");
+  const [pieces, setPieces] = useState(form ? form.assets.map((a) => [a.name, ...a.forms].join(", ")).join("\n") : "");
+  const [selected, setSelected] = useState<string[]>(() => (form ? [...form.engines] : defaultEnginesFor("search", engines)));
+  const [capMode, setCapMode] = useState<"cap" | "none">(form?.searchCap === 0 ? "none" : "cap");
+  const [cap, setCap] = useState(form?.searchCap ? form.searchCap : DEFAULT_CAP);
+  /** A saved Scan with no search setting of its own keeps none unless the person changes it. */
+  const [capTouched, setCapTouched] = useState(false);
+  const [name, setName] = useState(form?.name ?? "");
   const [createErr, setCreateErr] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
 
@@ -309,7 +360,7 @@ export default function ScanSetup({
       competitors,
       audience: audience.trim() || undefined,
       engines: selected,
-      searchCap: capMode === "none" ? 0 : Math.max(1, Math.min(20, cap)),
+      searchCap: form && form.searchCap === null && !capTouched ? null : capMode === "none" ? 0 : Math.max(1, Math.min(20, cap)),
       prompts: rows.map((r) => ({
         seed: r.seed,
         kind: r.kind,
@@ -322,6 +373,7 @@ export default function ScanSetup({
       })),
       ...(pairs.length > 0 && {
         pairs: pairs.map((p) => ({
+          ...(p.origin ? { origin: p.origin } : {}),
           group: p.group.trim(),
           situation: p.situation.trim(),
           situationWordings: (p.wordings ?? []).filter((w) => w.text.trim()).map((w) => ({ text: w.text.trim(), asker: w.asker, ...(w.edited && w.engineText ? { engineText: w.engineText, edited: true } : {}) })),
@@ -335,7 +387,7 @@ export default function ScanSetup({
       assets: parsedPieces,
       ownSites: lines(sites.replace(/,/g, "\n")),
     };
-    const r = await fetch("/api/scan", { method: "POST", headers, body: JSON.stringify(body) }).catch(() => null);
+    const r = await fetch(edit ? `/api/scan/${encodeURIComponent(edit.id)}` : "/api/scan", { method: edit ? "PUT" : "POST", headers, body: JSON.stringify(body) }).catch(() => null);
     const j = r ? await r.json().catch(() => null) : null;
     if (!r?.ok || !j?.project?.id) {
       setCreating(false);
@@ -351,10 +403,16 @@ export default function ScanSetup({
   return (
     <div className="grid max-w-3xl gap-6">
       <div>
-        <Link href="/app" className="text-[13px] text-ink-3 hover:text-ink">← All trackers</Link>
-        <h1 className={`${T.hero} mt-2`}>New Visibility scan</h1>
+        {edit ? (
+          <Link href={`/projects/${encodeURIComponent(edit.id)}`} className="text-[13px] text-ink-3 hover:text-ink">← Back to the Scan</Link>
+        ) : (
+          <Link href="/app" className="text-[13px] text-ink-3 hover:text-ink">← All trackers</Link>
+        )}
+        <h1 className={`${T.hero} mt-2`}>{edit ? "Edit the Scan" : "New Visibility scan"}</h1>
         <p className={`${T.sec} mt-1 max-w-xl`}>
-          A flat list of questions, asked across the assistants and read for who is named, who is picked and which sites are cited. Nothing runs until you start a collection.
+          {edit
+            ? "Change anything below, then save. Saved wordings stay as they are unless you change a situation or ask for new wordings."
+            : "A flat list of questions, asked across the assistants and read for who is named, who is picked and which sites are cited. Nothing runs until you start a collection."}
         </p>
       </div>
 
@@ -668,17 +726,17 @@ export default function ScanSetup({
         <p className={`${T.cap} text-ink-3`}>Only assistants that search return links: sources and searches are read on those alone{searchEngines === 0 ? " - none is picked" : ""}.</p>
         <div className="flex flex-wrap items-center gap-3 text-[13px]">
           <label className="flex items-center gap-1.5">
-            <input type="radio" checked={capMode === "cap"} onChange={() => setCapMode("cap")} /> Cap each answer at
-            <input type="number" min={1} max={20} className="input w-14 py-0.5" value={cap} onChange={(e) => setCap(Number(e.target.value) || 1)} disabled={capMode !== "cap"} /> searches
+            <input type="radio" checked={capMode === "cap"} onChange={() => { setCapMode("cap"); setCapTouched(true); }} /> Cap each answer at
+            <input type="number" min={1} max={20} className="input w-14 py-0.5" value={cap} onChange={(e) => { setCap(Number(e.target.value) || 1); setCapTouched(true); }} disabled={capMode !== "cap"} /> searches
           </label>
           <label className="flex items-center gap-1.5">
-            <input type="radio" checked={capMode === "none"} onChange={() => setCapMode("none")} /> No cap
+            <input type="radio" checked={capMode === "none"} onChange={() => { setCapMode("none"); setCapTouched(true); }} /> No cap
           </label>
         </div>
       </section>
 
       <section className={section}>
-        <div className="section-label">Create</div>
+        <div className="section-label">{edit ? "Save" : "Create"}</div>
         <label className="grid gap-1.5 text-sm font-medium">
           Name
           <input className="input w-full" maxLength={120} value={name} onChange={(e) => setName(e.target.value)} placeholder={brand.trim() ? `${brand.trim()} - Scan` : ""} />
@@ -694,7 +752,7 @@ export default function ScanSetup({
         {createErr && <p className={`${T.cap} text-danger`}>{createErr}</p>}
         <div>
           <button type="button" className="btn-primary px-4 py-2" disabled={!canCreate} onClick={() => void create()}>
-            {creating ? "Creating..." : "Create the Scan"}
+            {creating ? (edit ? "Saving..." : "Creating...") : edit ? "Save changes" : "Create the Scan"}
           </button>
         </div>
       </section>

@@ -38,7 +38,7 @@ export default async function ProjectPage({
   // A Scan (2026-12-07) has its own one-page results; staff can still open the tracker dashboard for its brand board
   // and run tools (?view=dashboard).
   if (project.kind === "scan" && !(staff && sp.view === "dashboard")) {
-    return <ScanPage {...await scanPageProps(project, staff)} />;
+    return <ScanPage {...await scanPageProps(project, staff, !isShareContext(auth) && canWrite(access))} />;
   }
   // The first-wave wording review (2026-11-11): only a member who can act
   // on it (write access, never a share link) is shown the warning.

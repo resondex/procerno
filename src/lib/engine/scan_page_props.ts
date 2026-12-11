@@ -83,8 +83,9 @@ function groupQuestions(record: ScanSetupRecord | null, rows: ScanPagePrompt[]):
 }
 
 /** What the Scan page's first paint needs (2026-12-07): the project, its newest run and the prompt families with
- * who wrote them. Never answer bodies. Shaped for ScanPage (src/app/projects/[id]/scan_page.tsx). */
-export async function scanPageProps(project: Project, staff: boolean) {
+ * who wrote them. Never answer bodies. Shaped for ScanPage (src/app/projects/[id]/scan_page.tsx). `canEdit` (a member
+ * with write access, never a share link) shows the "Edit setup" link while the Scan has no run (2026-12-11). */
+export async function scanPageProps(project: Project, staff: boolean, canEdit = false) {
   const [runs, intents, prompts, setup] = await Promise.all([
     store.listRuns(project.id),
     store.listIntents(project.id),
@@ -122,6 +123,7 @@ export async function scanPageProps(project: Project, staff: boolean) {
       prompts: rows,
       groups: groupQuestions(record, rows),
       staff,
+      canEdit: canEdit && !run,
     })
   );
 }

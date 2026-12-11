@@ -973,6 +973,10 @@ export interface Store {
         scenarioJourneys: string | null;
         engineSet: string[];
         reasonTaxonomy: string[];
+        /** A Scan edit (2026-12-11) may rename the brand; absent = the brand is left as it is. */
+        brand?: string;
+        /** A Scan edit (2026-12-11) keeps the dictionary; absent/false = the dictionary is cleared, as before. */
+        keepDictionary?: boolean;
       } | null;
       cells: {
         intent: {

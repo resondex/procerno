@@ -19,6 +19,8 @@
  *  8. the Scan structure rules: the five hand edits of 2026-12-07 fail the string readings and the 58 kept wordings
  *     do not; scan_term is never reworded; tracker stages ignore the new seed argument;
  *  9. the product-kind predicates, the Sample stage menu, the kind rule, the brand profile request.
+ * 10. reopening a Scan in setup: the form rebuilt from the store plans back to the same prompts and an equivalent
+ *     record (grouped, flat, and with no record), and an edit replaces the Scan in place, keeping the dictionary.
  *
  *   npx tsx scripts/sample_scan_test.mts     (in scripts/check_all.sh as "samplescan")
  */
@@ -371,6 +373,102 @@ ok("profile request with category names it", suggest.brandProfileUserContent("Br
     badCreate = e instanceof sc.ScanInputError ? "refused" : String(e);
   }
   ok("a refused create writes no project", badCreate === "refused" && !(await store.listProjects()).some((p: any) => p.brand === "Brand Q"), badCreate);
+}
+
+// 10. Reopening a Scan in setup (2026-12-11): the form rebuilt from the store plans back to the same prompts and an
+// equivalent record, and an edit replaces the Scan in place.
+{
+  const sc = await import(ROOT + "/src/lib/engine/scan_create.ts");
+  const se = await import(ROOT + "/src/lib/engine/scan_edit.ts");
+  // The record with group ids read as names (ids are positional and may renumber).
+  const norm = (rec: any) => {
+    const nameOf = new Map((rec.groups ?? []).map((g: any) => [g.id, g.name]));
+    return {
+      version: rec.version,
+      groups: (rec.groups ?? []).map((g: any) => ({ name: g.name, level: g.level, parent: g.parent ? nameOf.get(g.parent) : null })),
+      prompts: rec.prompts.map((p: any) => ({ ...p, group: p.group ? nameOf.get(p.group) : p.group ?? undefined, pair: p.pair ? { ...p.pair, id: undefined } : p.pair })),
+    };
+  };
+  const famTexts = (ps: any[]) => ps.map((p: any) => [p.kind, p.seed, (p.wordings ?? []).map((w: any) => [w.text, w.asker ?? null])]);
+  const storedTexts = async (id: string) => {
+    const its = (await store.listIntents(id)).sort((a: any, b: any) => a.seq - b.seq);
+    const ps = await store.listPrompts(id);
+    return its.map((i: any) => [i.stage, i.text, ps.filter((p: any) => p.intent_id === i.id).map((p: any) => p.text)]);
+  };
+  const sw = (n: number, tag: string) => Array.from({ length: n }, (_, k) => ({ text: `${tag} wording ${k + 1}.`, asker: k % 2 ? "a buyer" : null }));
+  const input: any = {
+    name: "Edit me",
+    brand: "Brand E",
+    category: "test widgets",
+    competitors: ["Rival One", "Rival Two"],
+    audience: "small teams",
+    userId: null,
+    engines: ["claude-sonnet-5"],
+    searchCap: 0,
+    prompts: [
+      { seed: "Which widget should I buy?", kind: "scan_choice", kindSuggested: "scan_choice", origin: "engine", wordings: [{ text: "What widget is best?", asker: "a buyer" }, { text: "Best widget to get?", asker: null, engineText: "Top widget to get?", edited: true }], group: "Loose group", label: "Pick" },
+      { seed: "widget trends", kind: "scan_term", kindSuggested: "scan_find", origin: "customer", repeats: 7 },
+      { seed: "Where do I read about widgets?", kind: "scan_find", origin: "customer", wordings: [] },
+    ],
+    pairs: [
+      { group: "Role A", situation: "We are a small team.", situationWordings: [...sw(7, "A"), { text: "Edited A.", asker: null, engineText: "Engine A.", edited: true }], origin: "engine", questions: [{ label: "Sources", text: "Where can I find research on it?", kind: "scan_find", kindSuggested: "scan_find" }, { label: "Pick", text: "Which vendor should we pick?", kind: "scan_choice" }] },
+      { group: "Role B", situation: "I run a large shop.", situationWordings: sw(9, "B"), questions: [{ label: "Sources", text: "Where can I find research on it?", kind: "scan_find" }] },
+    ],
+    groups: [{ name: "Role A", parent: "Buyers" }, { name: "Role B", parent: "Buyers" }],
+    level2: [{ name: "Buyers" }],
+    assets: [{ name: "Widget Index", forms: ["the index"] }],
+    ownSites: ["https://www.brand-e.example/about", "brand-e-blog.example"],
+    dictionary: sc.bareDictionary,
+  };
+  const made = await sc.createScan(input);
+  const planned = sc.planScanInput(input);
+  const project = await store.getProject(made.id);
+  const form = await se.loadScanForm(project);
+  ok("edit form: project fields", form.name === "Edit me" && form.brand === "Brand E" && form.category === "test widgets" && form.audience === "small teams" && form.searchCap === 0 && JSON.stringify(form.competitors) === JSON.stringify(["Rival One", "Rival Two"]) && JSON.stringify(form.engines) === JSON.stringify(project.engine_set));
+  same("edit form: pieces", form.assets, [{ name: "Widget Index", forms: ["the index"] }]);
+  same("edit form: own sites", [...form.ownSites].sort(), ["brand-e-blog.example", "brand-e.example"]);
+  same("edit form: two situations, their questions and wordings", form.pairs.map((p: any) => [p.group, p.situation, p.situationWordings.length, p.questions.map((q: any) => q.label)]), [["Role A", "We are a small team.", 8, ["Sources", "Pick"]], ["Role B", "I run a large shop.", 9, ["Sources"]]]);
+  same("edit form: an edited situation wording keeps the engine's wording", form.pairs[0].situationWordings[7], { text: "Edited A.", asker: null, engineText: "Engine A.", edited: true });
+  same("edit form: groups and larger groups", [form.groups, form.level2], [[{ name: "Role A", parent: "Buyers" }, { name: "Role B", parent: "Buyers" }, { name: "Loose group", parent: null }], [{ name: "Buyers" }]]);
+  const replanned = sc.planScanInput(form);
+  same("round trip: same prompts, same order, same wordings", famTexts(replanned.prompts), famTexts(planned.prompts));
+  same("round trip: equivalent setup record", norm(sc.scanSetupRecord(replanned.prompts, replanned.groups)), norm(JSON.parse((await store.getSetupDecision(made.id))!)));
+
+  // Version 1 (nothing grouped, labelled or paired) round-trips too, through the plain path.
+  const flatIn: any = { ...input, name: "Flat", brand: "Brand F", prompts: input.prompts.map((p: any) => ({ ...p, group: null, label: null })), pairs: [], groups: [], level2: [], ownSites: [] };
+  const flat = await sc.createScan(flatIn);
+  ok("version 1 stored for a flat Scan", JSON.parse((await store.getSetupDecision(flat.id))!).version === 1);
+  const flatForm = await se.loadScanForm(await store.getProject(flat.id));
+  same("version 1 round trip: prompts", famTexts(sc.planScanInput(flatForm).prompts), famTexts(sc.planScanInput(flatIn).prompts));
+  same("version 1 round trip: record", JSON.stringify(sc.scanSetupRecord(sc.planScanInput(flatForm).prompts)), (await store.getSetupDecision(flat.id))!);
+
+  // No record: each stored family is an ordinary prompt with its stored wordings.
+  const fb = se.scanFormInput({ project, record: null, intents: await store.listIntents(made.id), prompts: await store.listPrompts(made.id), assets: [], ownSites: [] });
+  same("no record: every stored family comes back as a prompt", fb.prompts.map((p: any) => [p.kind, p.seed, p.wordings.length]), (await storedTexts(made.id)).map(([k, t, ps]: any) => [k, t, k === "scan_term" ? 0 : ps.length - 1]));
+
+  // The edit: replaces in place, keeps the dictionary, adds a bare entry for a new rival, moves the own sites.
+  const dictBefore = await store.getDictionary(made.id);
+  const edited: any = { ...form, name: "Edited", competitors: ["Rival One", "Rival Three"], searchCap: null, prompts: form.prompts.slice(1), pairs: [form.pairs[0]], assets: [], ownSites: ["brand-e.example", "new-site.example"] };
+  await se.updateScan(project, edited);
+  const after = await store.getProject(made.id);
+  ok("edit: same project, fields replaced", after.id === made.id && after.name === "Edited" && after.search_cap === null && JSON.stringify(after.competitors) === JSON.stringify(["Rival One", "Rival Three"]));
+  const ep = sc.planScanInput(edited);
+  same("edit: stored prompts are the edited ones, none doubled", await storedTexts(made.id), ep.prompts.map((p: any) => [p.kind, p.seed, [p.seed, ...(p.wordings ?? []).map((w: any) => w.text)]]));
+  const dictAfter = await store.getDictionary(made.id);
+  ok("edit: every dictionary entry kept, by id", dictBefore.every((e: any) => dictAfter.some((x: any) => x.id === e.id && x.canonical === e.canonical)));
+  ok("edit: a bare entry for the new rival only", dictAfter.length === dictBefore.length + 1 && dictAfter.some((e: any) => e.canonical === "Rival Three" && e.aliases.length === 0));
+  same("edit: own sites replaced", [...(await se.loadScanForm(after)).ownSites].sort(), ["brand-e.example", "new-site.example"]);
+  ok("edit: pieces cleared", (await store.getOwnAssets(made.id)) === null);
+  same("edit: record rewritten", norm(JSON.parse((await store.getSetupDecision(made.id))!)), norm(sc.scanSetupRecord(ep.prompts, ep.groups)));
+  // A brand rename keeps the old entry and moves the own sites to the new one.
+  await se.updateScan(after, { ...edited, brand: "Brand E2" });
+  const renamed = await store.getProject(made.id);
+  const d2 = await store.getDictionary(made.id);
+  ok("rename: brand stored, old entry kept, new bare entry", renamed.brand === "Brand E2" && d2.some((e: any) => e.canonical === "Brand E") && d2.some((e: any) => e.canonical === "Brand E2"));
+  same("rename: own sites follow the brand", [...(await se.loadScanForm(renamed)).ownSites].sort(), ["brand-e.example", "new-site.example"]);
+  const owners = JSON.parse((await store.getSiteOwners(made.id))!);
+  const oldId = d2.find((e: any) => e.canonical === "Brand E").id;
+  ok("rename: the old brand owns none of them", Object.values(owners).every((r: any) => !r.owners.includes(oldId)));
 }
 
 fs.rmSync(tmp, { recursive: true, force: true });
