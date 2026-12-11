@@ -21,7 +21,9 @@ export type ScanPageItem =
       situation: string;
       wordings: number;
       origin: "engine" | "customer" | null;
-      questions: { intentId: string; label: string | null; question: string; kind: string; origin: "engine" | "customer" | null }[];
+      /** `closing` and `ownWordings` appear only when the question has a closing line, or its own wordings (or its
+       * closing line's), 2026-12-11. ownWordings counts the original. */
+      questions: { intentId: string; label: string | null; question: string; kind: string; origin: "engine" | "customer" | null; closing?: string; ownWordings?: number }[];
     };
 
 /** "The questions" by group (2026-12-11): larger groups with their groups, then groups in no larger group, then items in
@@ -66,7 +68,16 @@ function groupQuestions(record: ScanSetupRecord | null, rows: ScanPagePrompt[]):
       }
       item.wordings = Math.max(item.wordings, r.wordings);
       if (item.origin !== r.origin) item.origin = null;
-      item.questions.push({ intentId: r.intentId, label, question: rec.pair.question, kind: r.kind, origin: r.origin });
+      const own = Math.max(rec.pair.questionWordings?.length ?? 0, rec.pair.closingWordings?.length ?? 0);
+      item.questions.push({
+        intentId: r.intentId,
+        label,
+        question: rec.pair.question,
+        kind: r.kind,
+        origin: r.origin,
+        ...(rec.pair.closing ? { closing: rec.pair.closing } : {}),
+        ...(own > 0 ? { ownWordings: own + 1 } : {}),
+      });
     } else list.push({ type: "prompt", prompt: r, label });
   }
   const node = (g: { id: string; name: string }) => ({ id: g.id, name: g.name, items: itemsOf.get(g.id) ?? [] });

@@ -469,6 +469,87 @@ ok("profile request with category names it", suggest.brandProfileUserContent("Br
   const owners = JSON.parse((await store.getSiteOwners(made.id))!);
   const oldId = d2.find((e: any) => e.canonical === "Brand E").id;
   ok("rename: the old brand owns none of them", Object.values(owners).every((r: any) => !r.owners.includes(oldId)));
+
+  // 11. Reworded questions and closing lines (2026-12-11 ruling): question wording j and closing wording j are matched
+  // one to one with situation wording j; with neither, everything is exactly as before.
+  {
+    const base = { group: "Role R", situation: "We run a mid-size shop.", situationWordings: sw(9, "R"), questions: [{ label: "Pick", text: "Which vendor should we pick?", kind: "scan_choice" }] };
+    const plainFam = sc.expandScanPairs([base]);
+    const emptyFam = sc.expandScanPairs([{ ...base, questions: [{ ...base.questions[0], wordings: [], closing: "  ", closingWordings: [] }] }]);
+    same("no question wordings, no closing: families byte-identical", JSON.stringify(emptyFam), JSON.stringify(plainFam));
+    same("no question wordings, no closing: record byte-identical", JSON.stringify(sc.scanSetupRecord(emptyFam)), JSON.stringify(sc.scanSetupRecord(plainFam)));
+    same("pair record keeps only its four fields when none is used", Object.keys(plainFam[0].pair), ["id", "situation", "question", "situationWordings"]);
+    const qw = Array.from({ length: 9 }, (_, k) => `Which vendor fits us best, take ${k + 2}?`);
+    const cw = Array.from({ length: 9 }, (_, k) => `Answer briefly, take ${k + 2}.`);
+    const one = sc.expandScanPairs([{ ...base, questions: [{ ...base.questions[0], wordings: qw, closing: "Answer briefly." }] }])[0];
+    same("reworded question: first prompt = original situation + question + closing", one.seed, "We run a mid-size shop. Which vendor should we pick? Answer briefly.");
+    same("reworded question: prompt j joins situation wording j, question wording j and the closing", one.wordings.map((w: any) => w.text), sw(9, "R").map((w, k) => `${w.text} ${qw[k]} Answer briefly.`));
+    same("record keeps question wordings and closing", [one.pair.questionWordings, one.pair.closing, one.pair.closingWordings], [qw, "Answer briefly.", undefined]);
+    const two = sc.expandScanPairs([{ ...base, questions: [{ ...base.questions[0], closing: "Answer briefly.", closingWordings: cw }] }])[0];
+    same("closing wordings without question wordings: the question stays, the closing varies", two.wordings.map((w: any) => w.text), sw(9, "R").map((w, k) => `${w.text} Which vendor should we pick? ${cw[k]}`));
+    const plainClose = sc.expandScanPairs([{ ...base, questions: [{ ...base.questions[0], closing: "Answer briefly." }] }])[0];
+    ok("a closing with no wordings is appended to every prompt", [plainClose.seed, ...plainClose.wordings.map((w: any) => w.text)].every((t: string) => t.endsWith(" Which vendor should we pick? Answer briefly.")));
+    same("scanPairPrompts gives the stored prompts", sc.scanPairPrompts({ situation: base.situation, situationWordings: base.situationWordings.map((w) => w.text), question: "Which vendor should we pick?", questionWordings: qw, closing: "Answer briefly." }), [one.seed, ...one.wordings.map((w: any) => w.text)]);
+    // A situation wording dropped as a repeat drops the question wording at the same place.
+    const dup = sc.expandScanPairs([{ ...base, situationWordings: [...sw(8, "R"), { text: " we run a MID-SIZE shop. " }], questions: [{ ...base.questions[0], wordings: [...qw.slice(0, 8), "Dropped with its situation?"] }] }])[0];
+    ok("a dropped situation wording drops the matching question wording", dup.wordings.length === 8 && dup.pair.questionWordings.length === 8 && !dup.wordings.some((w: any) => w.text.includes("Dropped")));
+    const refuse2 = (label: string, f: () => unknown) => {
+      let msg = "";
+      try { f(); } catch (e) { msg = e instanceof sc.ScanInputError ? "refused" : `other: ${String(e)}`; }
+      ok(`refused: ${label}`, msg === "refused", msg);
+    };
+    refuse2("question wordings of the wrong count", () => sc.expandScanPairs([{ ...base, questions: [{ ...base.questions[0], wordings: qw.slice(1) }] }]));
+    refuse2("closing wordings of the wrong count", () => sc.expandScanPairs([{ ...base, questions: [{ ...base.questions[0], closing: "Answer briefly.", closingWordings: cw.slice(1) }] }]));
+    refuse2("closing wordings with no closing line", () => sc.expandScanPairs([{ ...base, questions: [{ ...base.questions[0], closingWordings: cw }] }]));
+    refuse2("an empty question wording", () => sc.expandScanPairs([{ ...base, questions: [{ ...base.questions[0], wordings: [...qw.slice(0, 8), "  "] }] }]));
+    let msg = "";
+    try { sc.expandScanPairs([{ ...base, questions: [{ ...base.questions[0], wordings: qw.slice(2) }] }]); } catch (e) { msg = String((e as Error).message); }
+    ok("the count refusal names the question and the situation's group", msg.includes('"Pick"') && msg.includes('"Role R"') && msg.includes("7") && msg.includes("9"), msg);
+
+    // Round trip through the store: a situation whose questions have wordings and closings, with an edited situation
+    // wording.
+    const rwIn: any = {
+      name: "Reworded",
+      brand: "Brand W",
+      category: "test widgets",
+      competitors: [],
+      audience: null,
+      userId: null,
+      engines: ["claude-sonnet-5"],
+      searchCap: null,
+      prompts: [],
+      pairs: [
+        {
+          group: "Role W",
+          situation: "We run a mid-size shop.",
+          situationWordings: [...sw(8, "W"), { text: "Edited W.", asker: null, engineText: "Engine W.", edited: true }],
+          origin: "engine",
+          questions: [
+            { label: "Pick", text: "Which vendor should we pick?", kind: "scan_choice", wordings: qw, closing: "Answer briefly.", closingWordings: cw },
+            { label: "Sources", text: "Where can I find research on it?", kind: "scan_find", closing: "List sources." },
+            { label: "Plain", text: "Which tool should we try first?", kind: "scan_choice" },
+          ],
+        },
+      ],
+      groups: [],
+      level2: [],
+      assets: [],
+      ownSites: [],
+      dictionary: sc.bareDictionary,
+    };
+    const rw = await sc.createScan(rwIn);
+    const rwPlan = sc.planScanInput(rwIn);
+    same("reworded create: stored prompts are the one-to-one joins", await storedTexts(rw.id), rwPlan.prompts.map((p: any) => [p.kind, p.seed, [p.seed, ...p.wordings.map((w: any) => w.text)]]));
+    ok("reworded create: the edited situation wording's engine text carries the same tail", rwPlan.prompts[0].wordings[8].engineText === `Engine W. ${qw[8]} ${cw[8]}`);
+    const rwForm = await se.loadScanForm(await store.getProject(rw.id));
+    same("reworded form: questions with their wordings and closings", rwForm.pairs[0].questions.map((q: any) => [q.label, q.wordings ?? null, q.closing ?? null, q.closingWordings ?? null]), [["Pick", qw, "Answer briefly.", cw], ["Sources", null, "List sources.", null], ["Plain", null, null, null]]);
+    same("reworded form: the edited situation wording comes back clean", rwForm.pairs[0].situationWordings[8], { text: "Edited W.", asker: null, engineText: "Engine W.", edited: true });
+    const rwRe = sc.planScanInput(rwForm);
+    same("reworded round trip: same prompts in the same order", famTexts(rwRe.prompts), famTexts(rwPlan.prompts));
+    same("reworded round trip: equivalent record", norm(sc.scanSetupRecord(rwRe.prompts, rwRe.groups)), norm(JSON.parse((await store.getSetupDecision(rw.id))!)));
+    await se.updateScan(await store.getProject(rw.id), rwForm);
+    same("reworded save unchanged: stored prompts identical", await storedTexts(rw.id), rwPlan.prompts.map((p: any) => [p.kind, p.seed, [p.seed, ...p.wordings.map((w: any) => w.text)]]));
+  }
 }
 
 fs.rmSync(tmp, { recursive: true, force: true });

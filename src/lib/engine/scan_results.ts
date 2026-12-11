@@ -264,7 +264,18 @@ export interface ScanSetupRecord {
     /** Version 2: the level 1 group id, null = ungrouped. */
     group?: string | null;
     label?: string | null;
-    pair?: { id: string; situation: string; question: string; situationWordings: string[] } | null;
+    /** A paired family: the situation, the question and the situation's other wordings; since 2026-12-11 also, only
+     * when given, the question's own wordings, its closing line and the closing line's own wordings (each list
+     * matched one to one with situationWordings - scan_pair_text.ts). */
+    pair?: {
+      id: string;
+      situation: string;
+      question: string;
+      situationWordings: string[];
+      questionWordings?: string[];
+      closing?: string;
+      closingWordings?: string[];
+    } | null;
   }[];
 }
 

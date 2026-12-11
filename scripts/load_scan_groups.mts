@@ -13,10 +13,13 @@
  *     assets: [{ name, forms: [..] }], ownSites: [..],
  *     level2: [{ name }],
  *     groups: [{ name, parent? }],
- *     pairs: [{ group, situation, situationWordings: [text | { text, asker? }], questions: [{ label, text, kind? }] }],
+ *     pairs: [{ group, situation, situationWordings: [text | { text, asker? }],
+ *               questions: [{ label, text, kind?, wordings?: [text], closing?, closingWordings?: [text] }] }],
  *     prompts: [{ seed, kind, wordings?: [text | { text, asker? }], repeats?, group?, label? }] }
  * A question's kind defaults to the shape rule (kindByRule on the question alone); the loader stops when the rule
- * cannot decide and no kind is given. Wordings are the customer's own (origin "customer").
+ * cannot decide and no kind is given. Wordings are the customer's own (origin "customer"). A question's `wordings` and
+ * `closingWordings` are matched one to one with the situation's wordings (same count, same order); `closing` is a line
+ * kept word for word after the question (2026-12-11, scan_pair_text.ts).
  */
 import fs from "node:fs";
 import path from "node:path";
@@ -50,7 +53,7 @@ interface Spec {
   ownSites?: string[];
   level2?: { name: string }[];
   groups?: { name: string; parent?: string | null }[];
-  pairs?: { group: string; situation: string; situationWordings?: W[]; questions: { label: string; text: string; kind?: string }[] }[];
+  pairs?: { group: string; situation: string; situationWordings?: W[]; questions: { label: string; text: string; kind?: string; wordings?: string[]; closing?: string | null; closingWordings?: string[] }[] }[];
   prompts?: { seed: string; kind: string; wordings?: W[]; repeats?: number | null; group?: string | null; label?: string | null }[];
 }
 const spec = JSON.parse(fs.readFileSync(path.resolve(specPath), "utf8")) as Spec;
@@ -89,7 +92,15 @@ const pairs = (spec.pairs ?? []).map((p, i) => ({
   origin: "customer" as const,
   questions: p.questions.map((q) => {
     const kind = kindOf(q.text, q.kind, `pair ${i + 1}`, false) as "scan_choice" | "scan_find";
-    return { label: q.label, text: q.text, kind, kindSuggested: kindByRule(q.text) };
+    return {
+      label: q.label,
+      text: q.text,
+      kind,
+      kindSuggested: kindByRule(q.text),
+      ...(q.wordings?.length ? { wordings: q.wordings } : {}),
+      ...(q.closing ? { closing: q.closing } : {}),
+      ...(q.closingWordings?.length ? { closingWordings: q.closingWordings } : {}),
+    };
   }),
 }));
 const prompts = (spec.prompts ?? []).map((p, i) => {

@@ -6,6 +6,7 @@ import Link from "next/link";
 import { EnginePicker, defaultEnginesFor, type EngineOption } from "@/app/components/engine_picker";
 import { T } from "@/app/projects/[id]/type_scale";
 import type { ScanFormInput } from "@/lib/engine/scan_edit";
+import { scanPairPrompts } from "@/lib/engine/scan_pair_text";
 
 /**
  * The Scan setup (2026-12-07, SCAN spec section 5). Five parts on one page, top to bottom:
@@ -59,6 +60,13 @@ interface PairQuestion {
   text: string;
   kind: QKind | null;
   kindSuggested: QKind | null;
+  /** The question's own wordings, matched one to one with the situation's (null = asked word for word after every
+   * situation wording). */
+  wordings: string[] | null;
+  /** A line after the question, kept word for word; and its other wordings, one per line ("" = the one line on every
+   * prompt). */
+  closing: string;
+  closingWordings: string;
 }
 /** A situation followed by several questions: the situation's wordings (null = not written yet) and its questions. */
 interface Pair {
@@ -102,7 +110,16 @@ function fromForm(form: ScanFormInput | undefined, termRepeats: number) {
     group: p.group,
     situation: p.situation,
     wordings: p.situationWordings.length > 0 ? p.situationWordings.map(toWording) : null,
-    questions: p.questions.map((q) => ({ id: id++, label: q.label, text: q.text, kind: q.kind, kindSuggested: isQKind(q.kindSuggested) ? q.kindSuggested : null })),
+    questions: p.questions.map((q) => ({
+      id: id++,
+      label: q.label,
+      text: q.text,
+      kind: q.kind,
+      kindSuggested: isQKind(q.kindSuggested) ? q.kindSuggested : null,
+      wordings: q.wordings?.length ? [...q.wordings] : null,
+      closing: q.closing ?? "",
+      closingWordings: (q.closingWordings ?? []).join("\n"),
+    })),
   }));
   const partOf: Record<string, string> = {};
   for (const g of form.groups) if (g.parent) partOf[g.name.toLowerCase()] = g.parent;
@@ -264,7 +281,7 @@ export default function ScanSetup({
   const patchPair = (id: number, p: Partial<Pair>) => setPairs((prev) => prev.map((x) => (x.id === id ? { ...x, ...p } : x)));
   const patchQuestion = (pid: number, qid: number, p: Partial<PairQuestion>) =>
     setPairs((prev) => prev.map((x) => (x.id === pid ? { ...x, questions: x.questions.map((q) => (q.id === qid ? { ...q, ...p } : q)) } : x)));
-  const newQuestion = (): PairQuestion => ({ id: nextId.current++, label: "", text: "", kind: null, kindSuggested: null });
+  const newQuestion = (): PairQuestion => ({ id: nextId.current++, label: "", text: "", kind: null, kindSuggested: null, wordings: null, closing: "", closingWordings: "" });
   const addPair = () => setPairs((prev) => [...prev, { id: nextId.current++, group: "", situation: "", wordings: null, questions: [newQuestion(), newQuestion()] }]);
 
   /** A question's kind, read from the question alone (the rule, else the cached suggestion). A short term is never a
@@ -294,6 +311,58 @@ export default function ScanSetup({
     }
     patchPair(p.id, { wordings: ((j.wordings[0] ?? []) as { text: string; asker: string }[]).map((w) => ({ text: w.text, asker: w.asker ?? null })) });
   }
+
+  /** A question's own wordings, written from the question alone under its kind's rules - the closing line is never
+   * sent and never reworded. */
+  async function writeQuestionWordings(p: Pair, q: PairQuestion) {
+    if (!ready || !q.text.trim() || !q.kind) return;
+    setBusy(`q${q.id}`);
+    setNote(null);
+    const r = await fetch("/api/scan/wordings", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ brand: brand.trim(), category: category.trim(), competitors, audience: audience.trim() || undefined, questions: [{ kind: q.kind, text: q.text.trim() }] }),
+    }).catch(() => null);
+    const j = r ? await r.json().catch(() => null) : null;
+    setBusy(null);
+    if (!r?.ok || !Array.isArray(j?.wordings)) {
+      setNote(j?.error ?? "The question's wordings did not come back - try again, or write them yourself.");
+      return;
+    }
+    patchQuestion(p.id, q.id, { wordings: ((j.wordings[0] ?? []) as { text: string }[]).map((w) => w.text) });
+  }
+
+  /** The situation wordings that are sent (non-empty), by their place in the list. */
+  const keptAt = (p: Pair) => (p.wordings ?? []).map((w, k) => (w.text.trim() ? k : -1)).filter((k) => k >= 0);
+  /** What a question sends: its wordings at the situation's kept places, its closing and the closing's lines. */
+  const questionOut = (p: Pair, q: PairQuestion) => {
+    const keep = keptAt(p);
+    const closing = q.closing.trim();
+    const cw = lines(q.closingWordings);
+    return {
+      ...(q.wordings ? { wordings: keep.map((k) => (q.wordings?.[k] ?? "").trim()) } : {}),
+      ...(closing ? { closing } : {}),
+      ...(cw.length > 0 ? { closingWordings: cw } : {}),
+    };
+  };
+  /** The first two prompts as sent, when the question or its closing has its own wordings; null otherwise. */
+  const previewOf = (p: Pair, q: PairQuestion): string[] | null => {
+    const out = questionOut(p, q);
+    if (!out.wordings && !out.closingWordings) return null;
+    try {
+      const keep = keptAt(p);
+      return scanPairPrompts({
+        situation: p.situation.trim(),
+        situationWordings: keep.map((k) => p.wordings![k].text.trim()),
+        question: q.text.trim(),
+        questionWordings: out.wordings ?? null,
+        closing: out.closing ?? null,
+        closingWordings: out.closingWordings ?? null,
+      }).slice(0, 2);
+    } catch {
+      return null;
+    }
+  };
 
   function editSituationWording(pid: number, k: number, text: string) {
     setPairs((prev) =>
@@ -330,6 +399,17 @@ export default function ScanSetup({
     if (qs.some((q) => !q.kind)) return "pick a kind for every question";
     const labels = qs.map((q) => q.label.trim().toLowerCase());
     if (new Set(labels).size !== labels.length) return "two questions share a label";
+    const n = keptAt(p).length;
+    for (const q of qs) {
+      const name = q.label.trim() || "a question";
+      if (q.wordings) {
+        if (q.wordings.length !== (p.wordings?.length ?? 0)) return `"${name}" has ${q.wordings.length} wordings; the situation has ${p.wordings?.length ?? 0} - give one for each`;
+        if (keptAt(p).some((k) => !q.wordings![k]?.trim())) return `a wording of "${name}" is empty`;
+      }
+      const cw = lines(q.closingWordings);
+      if (cw.length > 0 && !q.closing.trim()) return `"${name}" has wordings of a closing line but no closing line`;
+      if (cw.length > 0 && cw.length !== n) return `the closing line of "${name}" has ${cw.length} wordings; the situation has ${n} - give one for each`;
+    }
     return null;
   };
 
@@ -377,7 +457,7 @@ export default function ScanSetup({
           group: p.group.trim(),
           situation: p.situation.trim(),
           situationWordings: (p.wordings ?? []).filter((w) => w.text.trim()).map((w) => ({ text: w.text.trim(), asker: w.asker, ...(w.edited && w.engineText ? { engineText: w.engineText, edited: true } : {}) })),
-          questions: pairQuestions(p).map((q) => ({ label: q.label.trim(), text: q.text.trim(), kind: q.kind, kindSuggested: q.kindSuggested })),
+          questions: pairQuestions(p).map((q) => ({ label: q.label.trim(), text: q.text.trim(), kind: q.kind, kindSuggested: q.kindSuggested, ...questionOut(p, q) })),
         })),
       }),
       ...(groupNames.length > 0 && {
@@ -566,10 +646,58 @@ export default function ScanSetup({
                         className="input w-full py-1 text-[13px]"
                         maxLength={2000}
                         value={q.text}
-                        onChange={(e) => patchQuestion(p.id, q.id, { text: e.target.value, ...(q.kind === q.kindSuggested ? { kind: null, kindSuggested: null } : {}) })}
+                        onChange={(e) => patchQuestion(p.id, q.id, { text: e.target.value, wordings: null, ...(q.kind === q.kindSuggested ? { kind: null, kindSuggested: null } : {}) })}
                         onBlur={() => void suggestQuestionKind(p.id, q)}
                         placeholder="The question, as it is asked after the situation"
                       />
+                      <input
+                        className="input w-full py-1 text-[13px]"
+                        maxLength={500}
+                        value={q.closing}
+                        onChange={(e) => patchQuestion(p.id, q.id, { closing: e.target.value })}
+                        placeholder="Closing line - kept word for word (optional)"
+                      />
+                      {q.closing.trim() && (
+                        <textarea
+                          className="input min-h-12 w-full py-1 text-[13px]"
+                          value={q.closingWordings}
+                          onChange={(e) => patchQuestion(p.id, q.id, { closingWordings: e.target.value })}
+                          placeholder="Other wordings of the closing line, one per line, in the order of the situation's wordings (optional - leave empty to use the one line everywhere)"
+                        />
+                      )}
+                      <div className="flex flex-wrap items-center gap-3">
+                        <button
+                          type="button"
+                          className="text-[12px] text-primary disabled:text-ink-3"
+                          disabled={!ready || busy !== null || !q.text.trim() || !q.kind}
+                          onClick={() => void writeQuestionWordings(p, q)}
+                        >
+                          {busy === `q${q.id}` ? "Writing..." : q.wordings ? "Write wordings for this question again" : "Write wordings for this question"}
+                        </button>
+                        {q.wordings && (
+                          <button type="button" className="text-[12px] text-ink-3 hover:text-danger" onClick={() => patchQuestion(p.id, q.id, { wordings: null })}>
+                            Ask it as written after every situation wording
+                          </button>
+                        )}
+                      </div>
+                      {q.wordings && (
+                        <div className="grid gap-1 pl-3 border-l border-line">
+                          <div className={`${T.cap} text-ink-3`}>Its wordings, matched one to one with the situation&apos;s wordings below:</div>
+                          {q.wordings.map((w, k) => (
+                            <input
+                              key={k}
+                              className="input w-full py-1 text-[13px]"
+                              value={w}
+                              onChange={(e) => patchQuestion(p.id, q.id, { wordings: q.wordings!.map((x, i) => (i === k ? e.target.value : x)) })}
+                            />
+                          ))}
+                          {q.wordings.length < wordingsPer - 1 && (
+                            <button type="button" className="justify-self-start text-[12px] text-primary" onClick={() => patchQuestion(p.id, q.id, { wordings: [...q.wordings!, ""] })}>
+                              Add a wording ({q.wordings.length + 2} of {wordingsPer})
+                            </button>
+                          )}
+                        </div>
+                      )}
                     </div>
                   ))}
                   {p.questions.length < PAIR_QUESTIONS_MAX && (
@@ -606,12 +734,26 @@ export default function ScanSetup({
                         <>
                           <div className={`${T.cap} text-ink-3`}>Then each of these, after every situation above:</div>
                           <ul className="grid gap-0.5 pl-4">
-                            {qs.map((q) => (
-                              <li key={q.id} className={`${T.body} list-disc text-ink-2`}>
-                                {q.label.trim() ? <span className="font-medium">{q.label.trim()}: </span> : null}
-                                {q.text.trim()}
-                              </li>
-                            ))}
+                            {qs.map((q) => {
+                              const preview = previewOf(p, q);
+                              return (
+                                <li key={q.id} className={`${T.body} list-disc text-ink-2`}>
+                                  {q.label.trim() ? <span className="font-medium">{q.label.trim()}: </span> : null}
+                                  {preview ? (
+                                    <>
+                                      its own wordings, matched one to one. The first two prompts as sent:
+                                      <span className="block text-ink">1. {preview[0]}</span>
+                                      {preview[1] && <span className="block text-ink">2. {preview[1]}</span>}
+                                    </>
+                                  ) : (
+                                    <>
+                                      {q.text.trim()}
+                                      {q.closing.trim() ? ` ${q.closing.trim()}` : ""}
+                                    </>
+                                  )}
+                                </li>
+                              );
+                            })}
                           </ul>
                         </>
                       )}

@@ -196,9 +196,11 @@ function QuestionItem({ item }: { item: ScanPageItem }) {
           <li key={q.intentId} className={`${T.body} text-ink-2`}>
             {q.label && <span className="font-medium text-ink">{q.label}: </span>}
             {q.question}
+            {q.closing ? ` ${q.closing}` : ""}
             <span className={`${T.cap} text-ink-3`}>
               {" "}
               · {KIND_LABEL[q.kind] ?? q.kind}
+              {q.ownWordings ? ` · ${q.ownWordings} wordings` : ""}
               {item.origin === null ? originText(q.origin) : ""}
             </span>
           </li>

@@ -4,6 +4,8 @@ import { siteOf } from "./facts/sources";
 import { matchKey } from "../brand_key";
 import type { OwnAsset, Project } from "../types";
 import type { ScanKind, ScanSetupGroup, ScanSetupRecord } from "./scan_results";
+import { scanPairPrompts } from "./scan_pair_text";
+export { scanPairPrompts, type ScanPairTextInput } from "./scan_pair_text";
 
 /**
  * Creating a Scan (2026-12-07, SCAN spec sections 4-5): a project of kind "scan", one intent per prompt family (a
@@ -40,19 +42,38 @@ export interface ScanPromptInput {
    * line up side by side in the results. */
   label?: string | null;
   /** Set by expandScanPairs only - never taken from a client: the situation and question this family joins. */
-  pair?: { id: string; situation: string; question: string; situationWordings: string[] } | null;
+  pair?: ScanPairRecord | null;
 }
+
+/** What a paired family's record keeps to rebuild the form (the setup record's own type). The question's wordings,
+ * its closing line and the closing's wordings are written only when given (2026-12-11). */
+export type ScanPairRecord = NonNullable<ScanSetupRecord["prompts"][number]["pair"]>;
 
 /** One situation and the questions that follow it (2026-12-11). The situation is reworded (ten wordings, the
  * original included); each question is attached VERBATIM to every situation wording, so every question of one
- * situation is asked on the identical ten situations. Each (situation, question) is one prompt family. */
+ * situation is asked on the identical ten situations. Each (situation, question) is one prompt family.
+ * Since the owner's ruling of 2026-12-11 a question may carry its own wordings, matched ONE TO ONE with the
+ * situation's (prompt j = situation wording j + question wording j), and may end in a closing line kept word for word
+ * (or, with closingWordings, matched one to one the same way). A question with neither is attached word for word as
+ * before. */
 export interface ScanPairInput {
   /** The level 1 group its families go into (required). */
   group: string;
   situation: string;
   /** The situation's other wordings (at most SCAN_WORDINGS - 1). */
   situationWordings?: { text: string; asker?: string | null; engineText?: string; edited?: boolean }[];
-  questions: { label: string; text: string; kind: "scan_choice" | "scan_find"; kindSuggested?: ScanKind | null }[];
+  questions: {
+    label: string;
+    text: string;
+    kind: "scan_choice" | "scan_find";
+    kindSuggested?: ScanKind | null;
+    /** The question's other wordings (text only), as many as the situation's other wordings, in the same order. */
+    wordings?: string[] | null;
+    /** A short line after the question, kept word for word and never reworded by a writer. */
+    closing?: string | null;
+    /** The closing line's other wordings (entered by hand), as many as the situation's other wordings. */
+    closingWordings?: string[] | null;
+  }[];
   origin?: "engine" | "customer";
 }
 
@@ -162,9 +183,17 @@ export function expandScanPairs(pairs: ScanPairInput[]): ScanPromptInput[] {
     const given = pr.situationWordings ?? [];
     if (given.length > SCAN_WORDINGS - 1) throw new ScanInputError(`a situation has at most ${SCAN_WORDINGS - 1} other wordings`);
     const seen = new Set<string>([ci(situation)]);
-    const sw = given
-      .map((w) => ({ ...w, text: w.text.trim() }))
-      .filter((w) => w.text && !seen.has(ci(w.text)) && (seen.add(ci(w.text)), true));
+    // The situation's wordings cleaned once; `keep` holds the index each kept one had as given, so a question's or a
+    // closing line's own wordings (given in the same order) are matched to the same situation wording.
+    const keep: number[] = [];
+    const sw: typeof given = [];
+    given.forEach((w, k) => {
+      const text = w.text.trim();
+      if (!text || seen.has(ci(text))) return;
+      seen.add(ci(text));
+      keep.push(k);
+      sw.push({ ...w, text });
+    });
     if (pr.questions.length === 0 || pr.questions.length > SCAN_PAIR_QUESTIONS_MAX)
       throw new ScanInputError(`a situation needs 1 to ${SCAN_PAIR_QUESTIONS_MAX} questions`);
     const labels = new Set<string>();
@@ -180,21 +209,52 @@ export function expandScanPairs(pairs: ScanPairInput[]): ScanPromptInput[] {
       if (texts.has(ci(text))) throw new ScanInputError(`a question repeats in "${group}"`);
       labels.add(ci(label));
       texts.add(ci(text));
-      const join = (t: string) => `${t} ${text}`;
+      const closing = q.closing?.trim() || "";
+      const own = (list: string[] | null | undefined, what: string): string[] | null => {
+        if (!list || list.length === 0) return null;
+        if (list.length !== given.length)
+          throw new ScanInputError(
+            `the question "${label}" in "${group}" has ${list.length} other ${what}; its situation has ${given.length} - give one for each situation wording`
+          );
+        const t = list.map((x) => x.trim());
+        if (keep.some((k) => !t[k])) throw new ScanInputError(`one of the other ${what} of the question "${label}" in "${group}" is empty`);
+        return keep.map((k) => t[k]);
+      };
+      const qw = own(q.wordings, "wordings");
+      const cw = own(q.closingWordings, "wordings of its closing line");
+      if (cw && !closing) throw new ScanInputError(`the question "${label}" in "${group}" has wordings of a closing line but no closing line`);
+      const texts10 = scanPairPrompts({
+        situation,
+        situationWordings: sw.map((w) => w.text),
+        question: text,
+        questionWordings: qw,
+        closing: closing || null,
+        closingWordings: cw,
+      });
+      // An edited situation wording's engine text joined to the same tail as the wording it stands for.
+      const tailAt = (j: number) => texts10[j].slice(sw[j - 1].text.length + 1);
       out.push({
-        seed: join(situation),
+        seed: texts10[0],
         kind: q.kind,
         kindSuggested: q.kindSuggested ?? null,
         origin: pr.origin ?? "customer",
-        wordings: sw.map((w) => ({
-          text: join(w.text),
+        wordings: sw.map((w, k) => ({
+          text: texts10[k + 1],
           asker: w.asker ?? null,
-          ...(w.edited && w.engineText ? { engineText: join(w.engineText.trim()), edited: true } : {}),
+          ...(w.edited && w.engineText ? { engineText: `${w.engineText.trim()} ${tailAt(k + 1)}`, edited: true } : {}),
         })),
         repeats: null,
         group,
         label,
-        pair: { id, situation, question: text, situationWordings: sw.map((w) => w.text) },
+        pair: {
+          id,
+          situation,
+          question: text,
+          situationWordings: sw.map((w) => w.text),
+          ...(qw ? { questionWordings: qw } : {}),
+          ...(closing ? { closing } : {}),
+          ...(cw ? { closingWordings: cw } : {}),
+        },
       });
     }
   });

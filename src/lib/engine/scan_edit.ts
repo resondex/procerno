@@ -4,6 +4,7 @@ import { parseSiteOwners, withSiteOwners, type SiteOwnersMap } from "../site_own
 import { siteOf } from "./facts/sources";
 import { matchKey } from "../brand_key";
 import { parseScanSetup, type ScanKind, type ScanSetupRecord } from "./scan_results";
+import { scanPairTail } from "./scan_pair_text";
 import { planScanInput, scanCells, scanSetupRecord, ScanInputError, SCAN_TERM_REPEATS, type ScanCreateInput } from "./scan_create";
 import type { DictionaryEntry, Intent, OwnAsset, Project, Prompt } from "../types";
 
@@ -39,7 +40,16 @@ export interface ScanFormInput {
     situation: string;
     situationWordings: Wording[];
     origin: "engine" | "customer";
-    questions: { label: string; text: string; kind: "scan_choice" | "scan_find"; kindSuggested: ScanKind | null }[];
+    /** Each question; wordings, closing and closingWordings appear only when the stored question has them. */
+    questions: {
+      label: string;
+      text: string;
+      kind: "scan_choice" | "scan_find";
+      kindSuggested: ScanKind | null;
+      wordings?: string[];
+      closing?: string;
+      closingWordings?: string[];
+    }[];
   }[];
   groups: { name: string; parent: string | null }[];
   level2: { name: string }[];
@@ -141,13 +151,15 @@ export function scanFormInput(args: {
     if (p.pair && isQ(p.kind)) {
       let pr = pairAt.get(p.pair.id);
       if (!pr) {
-        const suffix = ` ${p.pair.question}`;
         const fam = p.wordings ?? [];
+        const pair = p.pair;
         pr = {
           group: group ?? "",
           situation: p.pair.situation,
           situationWordings: p.pair.situationWordings.map((text, k) => {
             const w = fam[k];
+            // The engine's wording of situation wording k was stored joined to the same tail as wording k.
+            const suffix = ` ${scanPairTail(pair, k + 1)}`;
             const engine = w?.edited && w.engineText ? (w.engineText.endsWith(suffix) ? w.engineText.slice(0, -suffix.length) : w.engineText) : undefined;
             return { text, asker: w?.asker ?? null, ...(engine ? { engineText: engine, edited: true } : {}) };
           }),
@@ -157,7 +169,15 @@ export function scanFormInput(args: {
         pairAt.set(p.pair.id, pr);
         pairs.push(pr);
       }
-      pr.questions.push({ label: p.label?.trim() ?? "", text: p.pair.question, kind: p.kind, kindSuggested: p.kindSuggested ?? null });
+      pr.questions.push({
+        label: p.label?.trim() ?? "",
+        text: p.pair.question,
+        kind: p.kind,
+        kindSuggested: p.kindSuggested ?? null,
+        ...(p.pair.questionWordings?.length ? { wordings: [...p.pair.questionWordings] } : {}),
+        ...(p.pair.closing ? { closing: p.pair.closing } : {}),
+        ...(p.pair.closingWordings?.length ? { closingWordings: [...p.pair.closingWordings] } : {}),
+      });
       continue;
     }
     prompts.push({

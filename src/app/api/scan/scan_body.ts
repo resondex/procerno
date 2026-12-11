@@ -52,6 +52,13 @@ export const Body = z.object({
               text: z.string().trim().min(1).max(2000),
               kind: z.enum(["scan_choice", "scan_find"]),
               kindSuggested: Kind.nullable().optional(),
+              /** The question's other wordings, matched one to one with the situation's (2026-12-11). Empty texts
+               * reach expandScanPairs, which refuses them in a sentence. */
+              wordings: z.array(z.string().max(2000)).max(SCAN_WORDINGS - 1).optional(),
+              /** A line after the question, kept word for word. */
+              closing: z.string().trim().max(500).nullable().optional(),
+              /** The closing line's other wordings, matched one to one with the situation's. */
+              closingWordings: z.array(z.string().max(500)).max(SCAN_WORDINGS - 1).optional(),
             })
           )
           .min(1)
